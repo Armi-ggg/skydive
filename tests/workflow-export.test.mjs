@@ -36,3 +36,18 @@ test('a workflow exceeding the limit by itself cannot produce an incomplete expo
   data.workflows[1].description = 'a'.repeat(270000)
   assert.throws(() => exportParts(JSON.stringify(data)), /WORKFLOW_EXPORT_SIZE/)
 })
+
+test('every export part can be reviewed and added to the same library in order', async () => {
+  const { reviewImport, importSelection, assertImportCurrent } = await import('../src/workflow-import.mjs')
+  const original = library(54)
+  const parts = exportParts(exportWorkflowJson(original))
+  assert.ok(parts.length > 1)
+  const saved = []
+  for (const part of parts) {
+    const { json, expected } = importSelection(reviewImport(part, saved))
+    const selected = importWorkflowJson(json)
+    assertImportCurrent(saved, selected, expected)
+    saved.push(...selected)
+  }
+  assert.deepEqual(saved.map(w => w.id), original.map(w => w.id))
+})
