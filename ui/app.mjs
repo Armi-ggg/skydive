@@ -2473,8 +2473,17 @@ function event(op, data) {
       openSettingsAt('extensions', $('companionDrawer'))
       break
     case 'oneShotGuideState':
-      if ($('oneShotGuideSlot') && data?.status && data.status !== 'idle') {
-        $('oneShotGuideSlot').hidden = false
+      const guideSlot = $('oneShotGuideSlot')
+      const localDismissal = data?.status === 'exited' && data.reason === 'dismiss'
+      if (localDismissal && guideSlot?.dataset.guideDismissal === 'reopened') {
+        // Accept the stopped state, but do not close an explicitly reopened panel
+        // or replace a newer guide state with the old dismissal acknowledgement.
+        const current = oneShotGuideUi?.getState()
+        if (current?.status !== 'ready' || current.generationId > data.generationId) return
+        oneShotGuideUi.update({ ...data, status: 'ready', reason: '', message: '' })
+        return
+      } else if (guideSlot && data?.status && data.status !== 'idle') {
+        guideSlot.hidden = localDismissal
       }
       oneShotGuideUi?.update?.({
         ...data,
@@ -2703,7 +2712,8 @@ document.addEventListener('keydown', (e) => {
     }
     if ($('oneShotGuideSlot') && !$('oneShotGuideSlot').hidden) {
       e.preventDefault()
-      if (native) call('oneShotGuide', { action: 'stop', reason: 'escape' }).catch(() => {})
+      $('oneShotGuideSlot').dataset.guideDismissal = 'closed'
+      if (native) call('oneShotGuide', { action: 'stop', reason: 'dismiss' }).catch(() => {})
       $('oneShotGuideSlot').hidden = true
       return
     }
@@ -6275,6 +6285,11 @@ function initIntegratedWidgets() {
   }
 
   // 10. One-shot guide & read-only screen suggestions
+  const dismissGuide = () => {
+    $('oneShotGuideSlot').dataset.guideDismissal = 'closed'
+    if (native) void call('oneShotGuide', { action: 'stop', reason: 'dismiss' }).catch(() => {})
+    $('oneShotGuideSlot').hidden = true
+  }
   if ($('oneShotGuideSlot')) {
     oneShotGuideUi = mountOneShotGuide($('oneShotGuideSlot'), {
       language: lang,
@@ -6322,11 +6337,8 @@ function initIntegratedWidgets() {
         else if (item.prompt) oneShotGuideUi.update({ status: 'guiding', instruction: item.prompt, suggestions: [] })
       },
       onResume: () => (native ? call('oneShotGuide', { action: 'resume' }) : null),
-      onDismiss: () => { $('oneShotGuideSlot').hidden = true },
-      onStop: ({ reason } = {}) => {
-        if (native) void call('oneShotGuide', { action: 'stop', reason }).catch(() => {})
-        $('oneShotGuideSlot').hidden = true
-      },
+      onStop: dismissGuide,
+      onDismiss: dismissGuide,
     })
   }
   for (const id of ['oneShotToggle', 'studioGuideBtn']) {
@@ -6336,6 +6348,7 @@ function initIntegratedWidgets() {
         if (!slot) return
         slot.hidden = !slot.hidden
         if (!slot.hidden) {
+          if (slot.dataset.guideDismissal === 'closed') slot.dataset.guideDismissal = 'reopened'
           oneShotGuideUi?.update?.({
             status: 'ready',
             language: lang,
