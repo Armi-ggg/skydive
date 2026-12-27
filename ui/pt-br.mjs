@@ -403,6 +403,8 @@ export const ptBR = {
   'Invalid OpenAI Realtime model name.': 'Nome de modelo do OpenAI Realtime inválido.',
   'Invalid OpenAI Realtime voice name.': 'Nome de voz do OpenAI Realtime inválido.',
   'Start OpenAI Realtime voice first.': 'Primeiro inicie a voz do OpenAI Realtime.',
+  'OpenAI Realtime could not reply. Try again.': 'O OpenAI Realtime não conseguiu responder. Tente de novo.',
+  'OpenAI Realtime could not reply. Check your API quota and try again.': 'O OpenAI Realtime não conseguiu responder. Confira o saldo da sua API e tente de novo.',
   'Start Live Voice first.': 'Primeiro inicie a voz ao vivo.',
   'Cloud screen sharing is blocked in local-only mode. Switch to vision mode or enable guide-only mode.': 'O compartilhamento de tela com a nuvem é bloqueado no modo só local. Mude para o modo de visão ou ative Somente guia.',
   'Desktop input via cloud Live is blocked in local-only mode.': 'A entrada no computador pelo Live na nuvem é bloqueada no modo só local.',
