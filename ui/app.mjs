@@ -1,3 +1,4 @@
+import { mountWorkflowLibrary } from './workflow-library.mjs'
 import { installStudio } from './studio.mjs'
 import { computeComposerState } from './composer-status.mjs'
 import { codexEffortFor, DEFAULT_OPENAI_MODEL, OPENAI_MODELS } from '../src/openai-models.mjs'
@@ -1529,6 +1530,7 @@ function showWorkflowNotice(msg) {
 }
 
 function setWorkflowView(view) {
+  invalidateWorkflowRequests()
   resetImportReview()
   if (view !== 'json') {
     workflowExport.reset()
@@ -1538,6 +1540,39 @@ function setWorkflowView(view) {
   $('wfEditorView').hidden = view !== 'editor'
   $('wfParamView').hidden = view !== 'params'
   $('wfJsonView').hidden = view !== 'json'
+  if (view === 'list') renderWorkflowList()
+}
+
+let workflowLibrary
+let workflowListRevision = 0
+let workflowViewRevision = 0
+
+function invalidateWorkflowRequests() {
+  workflowViewRevision++
+  workflowLibrary?.invalidate()
+}
+
+function workflowRequestCurrent(ticket) {
+  return workflowsOpen && ticket === workflowViewRevision
+}
+
+async function exportFromWorkflowList(ids) {
+  if (!workflowsOpen || $('wfListView').hidden) return
+  invalidateWorkflowRequests()
+  const ticket = workflowViewRevision
+  clearWorkflowMessages()
+  const current = () => workflowRequestCurrent(ticket) && !$('wfListView').hidden
+  try {
+    const json = await call('workflowExport', ids)
+    if (current()) openWorkflowJsonView('export', json)
+  } catch (e) {
+    if (current()) showWorkflowError(e)
+  }
+}
+
+function disposeWorkflowLibrary() {
+  workflowLibrary?.dispose()
+  workflowLibrary = null
 }
 
 function renderWorkflowList() {
@@ -1546,7 +1581,23 @@ function renderWorkflowList() {
   $('wfEmpty').hidden = workflows.length > 0
   $('wfExportAll').disabled = workflows.length === 0
   $('wfNewFromLast').disabled = !canSaveLastWorkflow
-  for (const wf of workflows) {
+  if (workflows.length < 2) disposeWorkflowLibrary()
+  else workflowLibrary ??= mountWorkflowLibrary(listEl, {
+    locale: lang,
+    refresh: renderWorkflowList,
+    exportSelected: ids => {
+      // The library owns its own ticket; supersede any single/all request.
+      workflowViewRevision++
+      clearWorkflowMessages()
+      return call('workflowExport', ids)
+    },
+    onExport: json => {
+      if (workflowsOpen && !$('wfListView').hidden) openWorkflowJsonView('export', json)
+    },
+    onError: showWorkflowError,
+  })
+  const visible = workflowLibrary?.update(workflows) ?? workflows
+  for (const wf of visible) {
     const card = document.createElement('div')
     card.className = 'wfCard'
     card.dataset.workflowId = wf.id
@@ -1555,6 +1606,7 @@ function renderWorkflowList() {
     const title = document.createElement('strong')
     title.textContent = wf.name
     head.append(title)
+    workflowLibrary?.addCheckbox(head, wf)
     const meta = document.createElement('div')
     meta.className = 'wfMeta'
     const stepChip = document.createElement('span')
@@ -1605,15 +1657,7 @@ function renderWorkflowList() {
     exportBtn.className = 'outline'
     exportBtn.dataset.wfAction = 'export'
     exportBtn.textContent = t('导出')
-    exportBtn.onclick = async () => {
-      clearWorkflowMessages()
-      try {
-        const json = await call('workflowExport', [wf.id])
-        openWorkflowJsonView('export', json)
-      } catch (e) {
-        showWorkflowError(e)
-      }
-    }
+    exportBtn.onclick = () => exportFromWorkflowList([wf.id])
     const delBtn = document.createElement('button')
     delBtn.type = 'button'
     delBtn.dataset.wfAction = 'delete'
@@ -1792,17 +1836,26 @@ async function openWorkflowsPanel(view = 'list') {
   workflowsOpen = true
   $('workflowsPanel').hidden = false
   clearWorkflowMessages()
+  setWorkflowView(view)
+  // Refresh the list even if the user has already opened an import form.
+  // Never replace a later store update or return to a closed panel.
+  const ticket = ++workflowListRevision
+  const previous = workflows
+  const current = () => ticket === workflowListRevision && workflows === previous
   try {
     const list = await call('workflowList')
-    if (Array.isArray(list)) workflows = list
+    if (!current() || !Array.isArray(list)) return
+    workflows = list
+    if (!$('wfListView').hidden) renderWorkflowList()
   } catch (e) {
-    showWorkflowError(e)
+    if (current() && !$('wfListView').hidden) showWorkflowError(e)
   }
-  renderWorkflowList()
-  setWorkflowView(view)
 }
 
 function closeWorkflowsPanel(restoreFocus = false) {
+  workflowListRevision++
+  workflowViewRevision++
+  disposeWorkflowLibrary()
   resetImportReview()
   workflowsOpen = false
   editingWorkflow = null
@@ -2410,7 +2463,10 @@ function event(op, data) {
       break
     case 'workflowsChanged':
       workflows = Array.isArray(data) ? data : []
-      if (workflowsOpen) renderWorkflowList()
+      if (workflowsOpen) {
+        invalidateWorkflowRequests()
+        renderWorkflowList()
+      }
       break
     case 'workflowParamsNeeded':
       openWorkflowParamPrompt(data)
@@ -2566,7 +2622,6 @@ const resetImportReview = installImportReview({
   error: showWorkflowError,
   finish(res) {
     if (Array.isArray(res?.workflows)) workflows = res.workflows
-    renderWorkflowList()
     setWorkflowView('list')
     showWorkflowNotice('已导入工作流')
     $('wfImportToggle').focus()
@@ -5188,7 +5243,6 @@ $('wfSaveEdit').onclick = async () => {
     const list = await call('workflowList')
     if (Array.isArray(list)) workflows = list
     editingWorkflow = null
-    renderWorkflowList()
     setWorkflowView('list')
     showWorkflowNotice('已保存工作流')
   } catch (e) {
@@ -5196,15 +5250,7 @@ $('wfSaveEdit').onclick = async () => {
   }
 }
 $('wfImportToggle').onclick = () => openWorkflowJsonView('import', '')
-$('wfExportAll').onclick = async () => {
-  clearWorkflowMessages()
-  try {
-    const json = await call('workflowExport', null)
-    openWorkflowJsonView('export', json)
-  } catch (e) {
-    showWorkflowError(e)
-  }
-}
+$('wfExportAll').onclick = () => exportFromWorkflowList(null)
 $('wfJsonClose').onclick = () => {
   clearWorkflowMessages()
   setWorkflowView('list')

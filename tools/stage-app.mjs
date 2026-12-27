@@ -222,6 +222,8 @@ const sources = {
     'workflow-compare.mjs',
     'workflow-compare-plan.mjs',
     'workflow-compare.css',
+    'workflow-library.css',
+    'workflow-library.mjs',
     'style.css',
     'studio.css',
     'studio.mjs',
