@@ -157,8 +157,8 @@ import {
 } from './speech.mjs'
 import { LocalTts } from './tts.mjs'
 import { createBridgeController, explicitSocketFromEnv, isPrivateIpcEnv } from './bridge.mjs'
-import { createUpdater, resolveMacBundlePath } from './updater.mjs'
-import { createUpdatePrompt } from './update-prompt.mjs'
+import { createUpdater, detectAppRuntime } from './updater.mjs'
+import { createUpdatePrompt, pickOfflineUpdate } from './update-prompt.mjs'
 import { claimSingleInstance, revealWindow } from './single-instance.mjs'
 import { applyPanelBounds, applyStudioBounds, assertScreenUnlocked, createGuideEscape, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
 import { trackScroll } from './undo.mjs'
@@ -182,11 +182,9 @@ const { app, BrowserWindow, Menu, dialog, globalShortcut, ipcMain, screen, shell
 const screenshotSize = (frame) => electron.nativeImage.createFromDataURL(frame).getSize()
 const nativePlanner = (slot, provider) => createNativePlanner(slot, provider, screenshotSize, modelPool.send)
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
-// Our DMG retains the Electron executable name, so isPackaged alone misses it.
-const macBundle = process.platform === 'darwin' && !process.defaultApp && root === join(process.resourcesPath, 'app')
-  ? resolveMacBundlePath(process.execPath) : null
+const { macBundle, isPackaged } = detectAppRuntime(root, app.isPackaged)
 const base = loadConfig(join(root, '.env'))
-const development = await developmentDecisions(base, app.isPackaged)
+const development = await developmentDecisions(base, isPackaged)
 let config = base,
   deciders,
   goalVerifier,
@@ -1418,7 +1416,7 @@ async function managePreferences(text) {
 }
 
 async function manageMcp(client) {
-  if (!app.isPackaged) throw Error('请使用安装版，源码模式请运行 npm run mcp -- --print-config codex')
+  if (!isPackaged) throw Error('请使用安装版，源码模式请运行 npm run mcp -- --print-config codex')
   if (!client) {
     const { response } = await dialog.showMessageBox(win, {
       message: 'MCP · 选择客户端', buttons: ['Cancel', 'Codex', 'Cursor'], defaultId: 0, cancelId: 0,
@@ -3728,7 +3726,7 @@ function makeStudio(surface) {
 }
 
 async function configure(options, notify = true) {
-  const settings = configureExecution(options, config, deciders, app.isPackaged)
+  const settings = configureExecution(options, config, deciders, isPackaged)
   const { region } = settings
   const targetDisplay = settings.desktop
     ? resolveDisplay(screen, settings.displayId ?? region?.displayId ?? null)
@@ -3904,7 +3902,7 @@ async function configure(options, notify = true) {
       makePanel()
       if (!trayController?.isHidden()) bridge?.resumeDesktop?.()
     } else if (wasDesktop) makeStudio()
-    if (!app.isPackaged && process.env.SKYDIVE_BG_ALLOW_LOOPBACK === '1') {
+    if (!isPackaged && process.env.SKYDIVE_BG_ALLOW_LOOPBACK === '1') {
       effectiveSettings = { ...effectiveSettings, backgroundBrowserAllowLoopback: true }
     }
     effectiveSettings = {
@@ -4477,15 +4475,8 @@ function register() {
           return updater.listSources()
         case 'setUpdateSource':
           return updater.setSource(data?.sourceId)
-        case 'importOfflineUpdate': {
-          const picked = await dialog.showOpenDialog(win, { properties: ['openFile'] })
-          if (picked.canceled || !picked.filePaths?.[0]) return updater.status()
-          return await updater.importOfflineUpdate({
-            filePath: picked.filePaths[0],
-            version: data?.version,
-            expectedSha256: data?.expectedSha256,
-          })
-        }
+        case 'importOfflineUpdate':
+          return await pickOfflineUpdate({ updater, language: updateLanguage, show: (options) => dialog.showOpenDialog(win, options) })
         case 'probeVoiceSources': {
           const pack = parseSpeechPackId(data?.pack ?? speechPack ?? DEFAULT_SPEECH_PACK) || DEFAULT_SPEECH_PACK
           return await resolveVoiceSources({ pack })
@@ -5620,7 +5611,7 @@ else app.whenReady().then(async () => {
   updater = createUpdater({
     currentVersion: app.getVersion(),
     directory: app.getPath('userData'),
-    isPackaged: app.isPackaged || Boolean(macBundle),
+    isPackaged,
     canRestart: canRestartForUpdate,
     isPromptOpen: () => updatePrompt?.presenting,
     relaunch: (execPath) => app.relaunch({ execPath }),
@@ -5633,7 +5624,7 @@ else app.whenReady().then(async () => {
     },
     quit: () => app.quit(),
   })
-  if (app.isPackaged || macBundle) {
+  if (isPackaged) {
     updatePrompt = createUpdatePrompt({
       status: updater.status,
       language: () => updateLanguage,
