@@ -1,4 +1,5 @@
 import { describe, keys, parseResult } from '../src/actions.mjs'
+import { termHints } from '../src/terms.mjs'
 import { PREFERENCE_PRECEDENCE_RULE } from '../src/preference-intent.mjs'
 import { StreamError, planDeadline, requestPlan } from './action-stream.mjs'
 
@@ -141,6 +142,7 @@ export function requestText(task) {
       step: task.rounds,
     })
   const uiControls = uiControlsFor(task)
+  const hints = termHints(task.goal)
   const applicationPreferences = task.applicationPreferences?.()
   return JSON.stringify({
     format: task.controls
@@ -164,6 +166,7 @@ export function requestText(task) {
     ...(uiControls ? { uiControls } : {}),
     ...(task.observerContext ? { recentScreenEvents: task.observerContext } : {}),
     currentRequest: task.goal,
+    ...(hints.length && { termHints: hints }),
     ...(task.config.fastDecision && { stepVerification: true }),
     ...(task.stepFeedback && { stepFeedback: task.stepFeedback }),
     ...(task.validationFeedback && { validationFeedback: task.validationFeedback }),
