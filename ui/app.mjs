@@ -2478,7 +2478,7 @@ function event(op, data) {
       }
       oneShotGuideUi?.update?.({
         ...data,
-        language: en ? 'en' : 'zh',
+        language: lang,
         compact: shellMode === 'capsule',
         authorized: Boolean(cfg.desktop),
         hasSelection: Boolean(data?.hasSelection ?? !$('selectionPreview').hidden),
@@ -2587,7 +2587,7 @@ if (native) {
     companionPreviewUi?.update?.({ config: caps.companion })
   }
   if (caps.oneShotGuide) {
-    oneShotGuideUi?.update?.({ ...caps.oneShotGuide, language: en ? 'en' : 'zh', compact: shellMode === 'capsule' })
+    oneShotGuideUi?.update?.({ ...caps.oneShotGuide, language: lang, compact: shellMode === 'capsule' })
   }
   if (caps.voiceReadiness) updateMicStatusUi({ ...caps.voiceReadiness, continuous: Boolean(cfg.continuous) })
   if (caps.modelEffort) modelEffortUi?.update?.(caps.modelEffort)
@@ -6277,7 +6277,7 @@ function initIntegratedWidgets() {
   // 10. One-shot guide & read-only screen suggestions
   if ($('oneShotGuideSlot')) {
     oneShotGuideUi = mountOneShotGuide($('oneShotGuideSlot'), {
-      language: en ? 'en' : 'zh',
+      language: lang,
       onTeachNext: ({ goal, entry }) =>
         native && cfg.desktop
           ? call('oneShotGuide', { action: 'teachNext', goal, entry })
@@ -6289,7 +6289,7 @@ function initIntegratedWidgets() {
                 '点击海报下方的“日落”或“松林”按钮。只教我模式只提示，不代操作。',
                 'Haz clic en Atardecer o Bosque debajo del póster. El modo guía solo sugiere.',
               ),
-              language: en ? 'en' : 'zh',
+              language: lang,
             }),
       onSuggestWindow: ({ entry }) => {
         if (shellMode === 'capsule') setShellMode('panel')
@@ -6302,7 +6302,7 @@ function initIntegratedWidgets() {
             { id: 's1', title: pick('Switch to Dusk theme', '切换为日落配色', 'Cambiar a tema Atardecer'), prompt: t('把配色换成日落') },
             { id: 's2', title: pick('Circle Favorite button', '圈出收藏按钮', 'Marcar botón Favorito'), prompt: t('圈出收藏按钮') },
           ],
-          language: en ? 'en' : 'zh',
+          language: lang,
         })
       },
       onFromSelection: ({ entry }) =>
@@ -6314,7 +6314,7 @@ function initIntegratedWidgets() {
               suggestions: [
                 { id: 'sel1', title: pick('Create calendar draft', '生成日历草稿', 'Crear borrador de calendario'), prompt: 'calendar' },
               ],
-              language: en ? 'en' : 'zh',
+              language: lang,
             }),
       onSelectSuggestion: (item) => {
         if (native && cfg.desktop) return call('oneShotGuide', { action: 'chooseSuggestion', id: item.id })
@@ -6338,7 +6338,7 @@ function initIntegratedWidgets() {
         if (!slot.hidden) {
           oneShotGuideUi?.update?.({
             status: 'ready',
-            language: en ? 'en' : 'zh',
+            language: lang,
             compact: shellMode === 'capsule',
             authorized: true,
             message: '',

@@ -5121,7 +5121,7 @@ function register() {
         case 'oneShotGuide': {
           if (!oneShotGuide) throw Error('一次性引导未初始化')
           const { action: gAction, goal, question, instruction, id, reason, entry, mode, language } = data || {}
-          const uiLang = language || (String(app.getLocale?.() || '').toLowerCase().startsWith('zh') ? 'zh' : 'en')
+          const uiLang = language || updateLanguage
           if (gAction === 'teachNext') return await oneShotGuide.teachNext({ goal, entry, language: uiLang })
           if (gAction === 'resume') return await oneShotGuide.resume({ entry })
           if (gAction === 'suggestWindow') return await oneShotGuide.askWindowSuggestions({ question, entry, language: uiLang })
@@ -5837,7 +5837,7 @@ else app.whenReady().then(async () => {
     }),
   )
   trayController.registerMenuContributor?.('suggestions', ({ en }) =>
-    oneShotGuide.trayItems({ language: en ? 'en' : 'zh' }),
+    oneShotGuide.trayItems({ language: en }),
   )
   capsuleDragWatch = watchCapsuleDrag(win, {
     x11: process.platform === 'linux' && !isWaylandSession(),
