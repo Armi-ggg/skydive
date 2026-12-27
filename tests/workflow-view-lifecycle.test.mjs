@@ -80,6 +80,21 @@ test('late native list and export responses cannot reopen or overwrite a newer w
   const freshList = await receive('workflowList', undefined)
   await freshList(saved)
   assert.deepEqual(await names(), ['Primeiro', 'Segundo'])
+  // A rehearsal may inspect the already loaded definition, but must not run or save it.
+  await page.evaluate(() => {
+    window.rehearsalCalls = []
+    const original = window.sky.call
+    window.sky.call = (op, data) => {
+      if (op.startsWith('workflow')) window.rehearsalCalls.push(op)
+      return original(op, data)
+    }
+  })
+  await click('#wfList [data-workflow-id=a] [data-wf-action=rehearse]')
+  await page.locator('#wfRehearsal').waitFor()
+  await page.locator('#wfRehearsal select').selectOption({ index: 1 })
+  await page.keyboard.press('Escape')
+  await page.locator('#wfRehearsal').waitFor({ state: 'detached' })
+  assert.deepEqual(await page.evaluate(() => window.rehearsalCalls), [])
   await oldList(older)
   assert.deepEqual(await names(), ['Primeiro', 'Segundo'])
 

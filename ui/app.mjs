@@ -1,3 +1,4 @@
+import { createRehearsalButton } from './workflow-rehearsal.mjs'
 import { mountWorkflowLibrary } from './workflow-library.mjs'
 import { installStudio } from './studio.mjs'
 import { computeComposerState } from './composer-status.mjs'
@@ -1672,7 +1673,8 @@ function renderWorkflowList() {
         showWorkflowError(e)
       }
     }
-    actions.append(runBtn, editBtn, exportBtn, delBtn)
+    const preview = createRehearsalButton(wf, lang, () => cfg.desktop, showWorkflowError)
+    actions.append(runBtn, preview, editBtn, exportBtn, delBtn)
     card.append(head, meta, actions)
     listEl.append(card)
   }
@@ -1853,6 +1855,7 @@ async function openWorkflowsPanel(view = 'list') {
 }
 
 function closeWorkflowsPanel(restoreFocus = false) {
+  $('wfRehearsal')?.close()
   workflowListRevision++
   workflowViewRevision++
   disposeWorkflowLibrary()
