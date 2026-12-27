@@ -332,6 +332,7 @@ export function createQuickActionRunner({
     const historyEntry = recordHistory(action, source)
     const submitMeta = {
       voice: Boolean(voice),
+      command: rendered.command,
       source,
       displayGoal: action.name,
       historyLabel: action.name,
@@ -341,7 +342,7 @@ export function createQuickActionRunner({
     const submitResult =
       typeof submitTemplate === 'function'
         ? submitTemplate(rendered.prompt, submitMeta)
-        : session?.submit?.(rendered.prompt, { voice: Boolean(voice) })
+        : session?.submit?.(rendered.prompt, { voice: Boolean(voice), command: rendered.command })
     onEvent?.('quickActionStarted', {
       action: { id: action.id, name: action.name, kind: action.kind },
       historyEntry,
