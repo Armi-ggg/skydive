@@ -142,6 +142,8 @@
 2. **OpenAI Realtime（v0.6.4）：** 需配置官方 `OPENAI_API_KEY`（不支持代理网关或 ChatGPT 订阅登录；可选 `OPENAI_REALTIME_MODEL=gpt-realtime`、`OPENAI_REALTIME_VOICE=alloy`）。确认数据共享说明后直连 `wss://api.openai.com/v1/realtime`，通过 `AudioCoordinator` 与本机麦克风、PTT 和离线播报严格互斥。
 3. 如需共享画面，先开启桌面视觉或只标注模式，核对显示器或选区，再单独授权 **共享选区画面（允许受控桌面动作）**。只标注模式禁止输入。控制模式下的操作仍需经过会话核验，并遵守当前审批和双脑设置。点 **断开连接** 结束连接。
 
+<a id="qwen-live"></a>
+
 ### 千问实时会话（Qwen Live）
 
 1. 打开 **设置 → 实时语音 → Qwen Live**，填写百炼 API 密钥和北京地域的业务空间 ID。**测试连接** 仅检查握手，不开麦、不截屏，也不启用桌面控制。如需重启后保留凭据，先勾选 **使用系统加密存储**，再点 **应用连接**。macOS 重启应用后需在这里解锁。
