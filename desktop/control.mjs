@@ -796,6 +796,11 @@ export class Control {
         if (a.name === 'move') return
         assertFocus?.()
         if (a.name === 'scroll') {
+          if (beforePress) {
+            await beforePress()
+            check(targetPoint)
+            assertFocus?.()
+          }
           this.wheelSeq++
           this.events.scroll?.()
           return this.driver.wheel(a.dy ?? 0, a.dx)
@@ -1123,6 +1128,9 @@ export class Control {
         if (beforePress) {
           await beforePress()
           this.observe()
+          // The hit test verified a single point; even a one-pixel drift may cross a pane boundary.
+          if (targetPoint && pointDistance(targetPoint, this.sample) > 0)
+            throw Error('指针偏离目标，已停止')
         }
         signal.throwIfAborted()
         this.assertDisplay()
