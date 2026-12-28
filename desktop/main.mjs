@@ -3179,10 +3179,11 @@ async function planLiveProposal(task, signal) {
   return [{ name: 'done', text: '已完成实时语音操作' }]
 }
 
-function stopLive(reason = 'closed') {
+function stopLive(reason = 'closed', disconnected = null) {
+  const live = activeLive()
+  if (disconnected && disconnected !== live) return
   liveRun++
   stopLiveFrameLoop()
-  const live = activeLive()
   sharedLive = null
   openaiRealtime = null
   const hadLiveMic = liveMic
@@ -3192,12 +3193,15 @@ function stopLive(reason = 'closed') {
   audio.stopOutput(reason)
   send('liveAudioStop', { reason })
   if (live) {
-    live.close(reason)
+    if (!disconnected) live.close(reason)
+    else dropReply()
     mark({ name: 'clearPreview' })
     mark({ name: 'clearLive' })
   }
   if (session.task?.live) session.stop(undefined, reason)
   if (hadLiveMic) send('endMic')
+  // A provider disconnect already published its terminal state and reason.
+  if (disconnected) return
   send('liveState', {
     provider: null,
     state: 'disconnected',
@@ -3207,6 +3211,37 @@ function stopLive(reason = 'closed') {
     micActive: false,
     paused: null,
   })
+}
+
+
+// The permission request can outlive a stop or a switch of provider. Assign
+// audio only to the connection created by this run, and retire it exactly once.
+async function connectLive(provider, needsMic, create) {
+  stopLive('restarting')
+  const run = liveRun
+  const allowed = !needsMic || process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
+  if (run !== liveRun) return null
+  if (!allowed) throw Error('麦克风权限未开启')
+  const live = create()
+  try {
+    if (needsMic) {
+      audio.claimInput({
+        id: provider === 'openai' ? 'openai-realtime' : 'shared-live',
+        stop: reason => {
+          if (activeLive() === live) stopLive(reason)
+        },
+      })
+    }
+    await live.connect()
+    if (activeLive() !== live) return null
+    liveMic = needsMic
+    live.setMicActive(needsMic)
+    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, ...formatLiveState(provider, live.status()) }
+  } catch (error) {
+    if (activeLive() === live) stopLive('connect_failed')
+    else if (activeLive()) return null
+    throw error
+  }
 }
 
 async function startLive(options = {}) {
@@ -3225,193 +3260,140 @@ async function startLive(options = {}) {
     const voice = options?.voice
       ? normalizeOpenAiRealtimeVoice(options.voice)
       : config.openaiRealtimeVoice
-    stopLive('restarting')
-    const run = liveRun
-    const allowed = process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
-    if (run !== liveRun) return null
-    if (!allowed) throw Error('麦克风权限未开启')
-    audio.claimInput({
-      id: 'openai-realtime',
-      stop: (reason) => stopLive(reason),
+    return connectLive(provider, true, () => {
+      const live = (openaiRealtime = new OpenAiRealtimeSession(
+        {
+          apiKey,
+          model,
+          voice,
+          inputSampleRate: LIVE_INPUT_SAMPLE_RATE,
+          tagFrame: (frame, id) => tagLiveFrame(electron.nativeImage, frame, id),
+        },
+        {
+          onState(status) {
+            if (openaiRealtime === live) send('liveState', formatLiveState('openai', status))
+          },
+          onAudioChunk(chunk) {
+            if (openaiRealtime !== live) return
+            const { sessionId, turnId, playbackSeq } = chunk
+            audio.claimOutput({
+              id: 'openai-realtime-audio',
+              stop: (reason) => {
+                const playback = { sessionId, turnId, playbackSeq }
+                if (openaiRealtime !== live) return false
+                return live.notifyPlaybackStopped(playback, async (target) => {
+                  try {
+                    // The renderer owns the playback clock. Read it while
+                    // stopping this specific queue, before clearing its state.
+                    return await request('stopLiveAudio', target, AbortSignal.timeout(500))
+                  } finally {
+                    // Also stop on timeout/failure, but never stop a newer queue.
+                    if (openaiRealtime === live) send('liveAudioStop', { reason, ...playback })
+                  }
+                })
+              },
+            })
+            send('liveAudioChunk', chunk)
+          },
+          onStopAudio(reason, playback) {
+            if (openaiRealtime !== live) return
+            audio.releaseOutput('openai-realtime-audio')
+            if (playback) {
+              return request('stopLiveAudio', playback, AbortSignal.timeout(500))
+            }
+            send('liveAudioStop', { reason })
+          },
+          onTranscript(entry) {
+            if (openaiRealtime !== live) return
+            send('liveTranscript', { provider: 'openai', ...entry })
+            if (entry.role === 'model') showReply(entry.text, true)
+          },
+          onText(entry) {
+            if (openaiRealtime !== live) return
+            send('liveTranscript', { provider: 'openai', role: 'model', ...entry })
+            showReply(entry.text, true)
+          },
+          onFreshFrame: () => openaiRealtime === live && captureLiveFrame(true),
+          onProposeActions(entry) {
+            if (openaiRealtime !== live || !live.isCallCurrent(entry)) {
+              return { status: 'cancelled', reason: 'stale_turn', executed: false }
+            }
+            return submitRealtimeProposal(session, entry)
+          },
+          onAnnotate(entry) {
+            if (openaiRealtime === live) showLiveMarks(entry)
+          },
+          onError(reason) {
+            if (openaiRealtime === live) send('error', reason)
+          },
+          onClose: () => stopLive('disconnected', live),
+        },
+      ))
+      return live
     })
-    const live = (openaiRealtime = new OpenAiRealtimeSession(
-      {
-        apiKey,
-        model,
-        voice,
-        inputSampleRate: LIVE_INPUT_SAMPLE_RATE,
-        tagFrame: (frame, id) => tagLiveFrame(electron.nativeImage, frame, id),
-      },
+  }
+
+  let source
+  const settings = liveOptions(config, options, electron.nativeImage, (...args) => {
+    if (source && sharedLive === source) return captureLiveFrame(...args)
+  })
+  const needsMic = !settings.protocol || settings.protocol.inputMode === 'microphone'
+  return connectLive(provider, needsMic, () => {
+    const live = (sharedLive = new LiveSession(
+      settings,
       {
         onState(status) {
-          if (openaiRealtime === live) send('liveState', formatLiveState('openai', status))
+          if (sharedLive === live) send('liveState', formatLiveState(provider, status))
         },
         onAudioChunk(chunk) {
-          if (openaiRealtime !== live) return
+          if (sharedLive !== live) return
           const { sessionId, turnId, playbackSeq } = chunk
           audio.claimOutput({
-            id: 'openai-realtime-audio',
+            id: 'shared-live-audio',
             stop: (reason) => {
               const playback = { sessionId, turnId, playbackSeq }
-              if (openaiRealtime !== live) return false
-              return live.notifyPlaybackStopped(playback, async (target) => {
-                try {
-                  // The renderer owns the playback clock. Read it while
-                  // stopping this specific queue, before clearing its state.
-                  return await request('stopLiveAudio', target, AbortSignal.timeout(500))
-                } finally {
-                  // Also stop on timeout/failure, but never stop a newer queue.
-                  if (openaiRealtime === live) send('liveAudioStop', { reason, ...playback })
-                }
-              })
+              if (sharedLive !== live || !live.notifyPlaybackStopped(playback)) return false
+              send('liveAudioStop', { reason, ...playback })
+              return true
             },
           })
           send('liveAudioChunk', chunk)
         },
-        onStopAudio(reason, playback) {
-          if (openaiRealtime !== live) return
-          audio.releaseOutput('openai-realtime-audio')
-          if (playback) {
-            return request('stopLiveAudio', playback, AbortSignal.timeout(500))
-          }
+        onStopAudio(reason) {
+          if (sharedLive !== live) return
+          audio.releaseOutput('shared-live-audio')
           send('liveAudioStop', { reason })
         },
         onTranscript(entry) {
-          if (openaiRealtime !== live) return
-          send('liveTranscript', { provider: 'openai', ...entry })
-          if (entry.role === 'model') showReply(entry.text, true)
+          if (sharedLive !== live) return
+          send('liveTranscript', { provider, ...entry })
+          if (entry.role === 'model') showReply(liveReplyText(entry), true)
         },
         onText(entry) {
-          if (openaiRealtime !== live) return
-          send('liveTranscript', { provider: 'openai', role: 'model', ...entry })
+          if (sharedLive !== live) return
+          send('liveTranscript', { provider, role: 'model', ...entry })
           showReply(entry.text, true)
         },
-        onFreshFrame: () => captureLiveFrame(true),
+        onFreshFrame: () => sharedLive === live && captureLiveFrame(true),
+        onSelectionFrame: () => sharedLive === live && captureLiveFrame(true, true),
         onProposeActions(entry) {
-          if (openaiRealtime !== live || !live.isCallCurrent(entry)) {
+          if (sharedLive !== live || !live.isCallCurrent(entry)) {
             return { status: 'cancelled', reason: 'stale_turn', executed: false }
           }
-          return submitRealtimeProposal(session, entry)
+          return submitLiveProposal(session, entry)
         },
         onAnnotate(entry) {
-          if (openaiRealtime === live) showLiveMarks(entry)
+          if (sharedLive === live) showLiveMarks(entry)
         },
         onError(reason) {
-          if (openaiRealtime === live) send('error', reason)
+          if (sharedLive === live) send('error', reason)
         },
-        onClose() {
-          if (openaiRealtime !== live) return
-          openaiRealtime = null
-          dropReply()
-          mark({ name: 'clearLive' })
-          stopLiveFrameLoop()
-          const hadMic = liveMic
-          liveMic = false
-          audio.releaseInput('openai-realtime')
-          audio.stopOutput('disconnected')
-          send('liveAudioStop', { reason: 'disconnected' })
-          if (hadMic) send('endMic')
-        },
+        onClose: () => stopLive('disconnected', live),
       },
     ))
-    try {
-      await live.connect()
-      if (openaiRealtime !== live) return null
-      liveMic = true
-      live.setMicActive(true)
-      return { sampleRate: LIVE_INPUT_SAMPLE_RATE, ...formatLiveState('openai', live.status()) }
-    } catch (e) {
-      if (openaiRealtime === live) stopLive('connect_failed')
-      throw e
-    }
-  }
-  const settings = liveOptions(config, options, electron.nativeImage, captureLiveFrame)
-  const needsMic = !settings.protocol || settings.protocol.inputMode === 'microphone'
-  stopLive('restarting')
-  const run = liveRun
-  const allowed = !needsMic || process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
-  if (run !== liveRun) return null
-  if (!allowed) throw Error('麦克风权限未开启')
-  if (needsMic) {
-    audio.claimInput({
-      id: 'shared-live',
-      stop: (reason) => stopLive(reason),
-    })
-  }
-  const live = (sharedLive = new LiveSession(
-    settings,
-    {
-      onState(status) {
-        if (sharedLive === live) send('liveState', formatLiveState(provider, status))
-      },
-      onAudioChunk(chunk) {
-        if (sharedLive !== live) return
-        const { sessionId, turnId, playbackSeq } = chunk
-        audio.claimOutput({
-          id: 'shared-live-audio',
-          stop: (reason) => {
-            const playback = { sessionId, turnId, playbackSeq }
-            if (sharedLive !== live || !live.notifyPlaybackStopped(playback)) return false
-            send('liveAudioStop', { reason, ...playback })
-            return true
-          },
-        })
-        send('liveAudioChunk', chunk)
-      },
-      onStopAudio(reason) {
-        if (sharedLive !== live) return
-        audio.releaseOutput('shared-live-audio')
-        send('liveAudioStop', { reason })
-      },
-      onTranscript(entry) {
-        if (sharedLive !== live) return
-        send('liveTranscript', { provider, ...entry })
-        if (entry.role === 'model') showReply(liveReplyText(entry), true)
-      },
-      onText(entry) {
-        if (sharedLive !== live) return
-        send('liveTranscript', { provider, role: 'model', ...entry })
-        showReply(entry.text, true)
-      },
-      onFreshFrame: () => captureLiveFrame(true),
-      onSelectionFrame: () => captureLiveFrame(true, true),
-      onProposeActions(entry) {
-        if (sharedLive !== live || !live.isCallCurrent(entry)) {
-          return { status: 'cancelled', reason: 'stale_turn', executed: false }
-        }
-        return submitLiveProposal(session, entry)
-      },
-      onAnnotate(entry) {
-        if (sharedLive === live) showLiveMarks(entry)
-      },
-      onError(reason) {
-        if (sharedLive === live) send('error', reason)
-      },
-      onClose() {
-        if (sharedLive !== live) return
-        sharedLive = null
-        dropReply()
-        mark({ name: 'clearLive' })
-        stopLiveFrameLoop()
-        const hadMic = liveMic
-        liveMic = false
-        audio.releaseInput('shared-live')
-        audio.stopOutput('disconnected')
-        send('liveAudioStop', { reason: 'disconnected' })
-        if (hadMic) send('endMic')
-      },
-    },
-  ))
-  try {
-    await live.connect()
-    if (sharedLive !== live) return null
-    liveMic = needsMic
-    live.setMicActive(needsMic)
-    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, ...formatLiveState(provider, live.status()) }
-  } catch (e) {
-    if (sharedLive === live) stopLive('connect_failed')
-    throw e
-  }
+    source = live
+    return live
+  })
 }
 
 function setLiveScreenShare(options = {}) {
@@ -4344,18 +4326,1341 @@ async function applyUpdate() {
   return outcome
 }
 
-function register() {
+function windowControls() {
   const requestMacPermission = createMacPermissionRequest({
     systemPreferences, dialog, win, bundle: macBundle,
     available: () => process.platform === 'darwin' && !win.isDestroyed() && win.isVisible() &&
       !trayController.captureBlocked() && !control && !selecting && !session.controller,
   })
+
+  async function askPermission(data, op) {
+    return await requestMacPermission(data?.kind, op === 'macReauthorize', data?.lang)
+  }
+
+  return {
+    boot(data) {
+      updateLanguage = data
+      // The tray rebuilds its menu at once, so the starters need their language first.
+      quickActionStore?.setLanguage(data)
+      trayController?.setLanguage(data)
+      if (!speechPrefsInitialized) speechLanguage = data === 'zh' ? 'zh' : 'en'
+      return capabilities()
+    },
+    expand() {
+      if (standby) makeStudio()
+    },
+    macSurface(data) {
+      if (process.platform !== 'darwin' || control || selecting) return
+      if (data === 'bar') {
+        standby = true
+        positionPanel(130)
+      } else makeStudio(data)
+    },
+    macHide() {
+      if (process.platform === 'darwin') trayController.hideToTray('mac-hide')
+    },
+    macReauthorize: askPermission,
+    macRequestPermission: askPermission,
+  }
+}
+
+function speechControls() {
+  return {
+    testMic(data) {
+      // The volume meter runs locally. Keep the PCM / speech planner gate closed.
+      if (data === true) stopSpeaking('test-mic')
+      testingMic = data === true && !mic && !audio.inputOwner && !control
+      return testingMic
+    },
+    async voiceTest(data) {
+      if (!Number.isSafeInteger(data?.id)) return false
+      if (data.stop) return voiceTest.stop(data.id)
+      if (!activeSpeechConfig().ready) return 'missing'
+      return await voiceTest.start(data.id)
+    },
+    stopTts() {
+      return stopSpeaking('ui-stop')
+    },
+    setSpeechPrefs(data) {
+      let speechChanged = false
+      if (data && typeof data === 'object') {
+        if (typeof data.language === 'string') tts.setLanguage(data.language)
+        if (typeof data.ttsHeadphones === 'boolean') tts.setHeadphones(data.ttsHeadphones)
+        if (typeof data.speechPack === 'string') {
+          const nextPack = normalizeSpeechPackId(data.speechPack, speechPack ?? DEFAULT_SPEECH_PACK)
+          if (nextPack !== speechPack) {
+            speechPack = nextPack
+            speechChanged = true
+          }
+          speechPrefsInitialized = true
+        }
+        if (typeof data.speechLanguage === 'string') {
+          const nextLang = normalizeSpeechLanguage(data.speechLanguage, speechLanguage)
+          if (nextLang !== speechLanguage) {
+            speechLanguage = nextLang
+            speechChanged = true
+          }
+          speechPrefsInitialized = true
+        }
+        if (typeof data.speechHotwords === 'string') {
+          const nextHotwords = normalizeSpeechHotwords(data.speechHotwords)
+          if (nextHotwords !== speechHotwords) {
+            speechHotwords = nextHotwords
+            speechChanged = true
+          }
+        }
+        if (speechChanged) {
+          if (voiceTest.active) voiceTest.stop(undefined, { cancelled: true })
+          if (mic || ptt.isActive()) stopMic('speech-switch')
+          if (!activeSpeechConfig().ready) speech.close()
+          else if (speechWarmupEnabled && (standby || control || practiceReady)) warmSpeech()
+        }
+        if (typeof data.speechWarmup === 'boolean' && process.env.SKYDIVE_SPEECH_WARMUP !== '0') {
+          speechWarmupEnabled = data.speechWarmup
+          if (!speechWarmupEnabled && !mic && !voiceTest.active) speech.close()
+          else if (speechWarmupEnabled && (standby || control || practiceReady)) warmSpeech()
+        }
+        if (typeof data.ttsEnabled === 'boolean') tts.setEnabled(data.ttsEnabled)
+      }
+      return {
+        speechWarmup: speechWarmupEnabled,
+        speechWarmupDisabledByEnv: process.env.SKYDIVE_SPEECH_WARMUP === '0',
+        tts: tts.status(),
+        ...speechStatus(),
+      }
+    },
+  }
+}
+
+function supportControls() {
+  let localGuide
+
+  return {
+    async permissions() {
+      return await setupPermissions({ systemPreferences, macBundle })
+    },
+    async doctor() {
+      return await runDoctor({ systemPreferences, config, resourcesPath: process.resourcesPath, appRoot: root })
+    },
+    async diagnosticsRedacted() {
+      const bundle = await collectRedactedDiagnostics({
+        appVersion: app.getVersion(),
+        systemPreferences,
+        config,
+        resourcesPath: process.resourcesPath,
+        appRoot: root,
+        updaterStatus: updater?.status?.() ?? null,
+        shortcuts: { hotkey: shortcut, voiceHotkey: voiceShortcut, conflicts: shortcutConflicts },
+        preferencesSummary: preferences ? preferenceDiagnostics(preferences) : { preserved: true },
+        recentEvents: recentDiagnosticEvents,
+      })
+      return { ...bundle, summary: formatDiagnosticsSummary(bundle) }
+    },
+    async exportDiagnostics(data) {
+      const bundle =
+        data && typeof data === 'object'
+          ? sanitizeReportForExport(data)
+          : sanitizeReportForExport(
+              await collectRedactedDiagnostics({
+                appVersion: app.getVersion(),
+                systemPreferences,
+                config,
+                resourcesPath: process.resourcesPath,
+                appRoot: root,
+                updaterStatus: updater?.status?.() ?? null,
+                shortcuts: { hotkey: shortcut, voiceHotkey: voiceShortcut, conflicts: shortcutConflicts },
+                preferencesSummary: preferences ? preferenceDiagnostics(preferences) : { preserved: true },
+                recentEvents: recentDiagnosticEvents,
+              }),
+            )
+      const picked = await dialog.showSaveDialog(win, {
+        title: '导出脱敏诊断报告',
+        defaultPath: 'open-skydive-diagnostics.json',
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (picked.canceled || !picked.filePath) return { saved: false }
+      writeFileSync(picked.filePath, JSON.stringify(bundle, null, 2) + '\n', { mode: 0o600 })
+      return { saved: true, filePath: picked.filePath }
+    },
+    async checkUpdate(data) {
+      return await updater.check({
+        sourceId: typeof data?.sourceId === 'string' ? data.sourceId : undefined,
+        resume: data?.resume !== false,
+      })
+    },
+    cancelUpdate(data) {
+      return updater.cancel({ discardPartial: Boolean(data?.discardPartial) })
+    },
+    acknowledgeUpgrade() {
+      return updater.acknowledgeUpgrade()
+    },
+    listUpdateSources() {
+      return updater.listSources()
+    },
+    setUpdateSource(data) {
+      return updater.setSource(data?.sourceId)
+    },
+    async importOfflineUpdate() {
+      return await pickOfflineUpdate({ updater, language: updateLanguage, show: (options) => dialog.showOpenDialog(win, options) })
+    },
+    async probeVoiceSources(data) {
+      const pack = parseSpeechPackId(data?.pack ?? speechPack ?? DEFAULT_SPEECH_PACK) || DEFAULT_SPEECH_PACK
+      return await probeSpeechPackSources(pack)
+    },
+    cancelVoiceInstall() {
+      if (!installingChild || voiceProgress === null) return { cancelled: false }
+      installingChild.stdin.end()
+      return { cancelled: true }
+    },
+    async openPractice(data) {
+      const result = await openPractice(session, configure, data?.trial === true)
+      if (result.ok && (standby || process.platform === 'darwin')) makeStudio()
+      return result
+    },
+    openModelSetup() {
+      send('openModelSetup', { source: 'setupJourney' })
+      return { ok: true }
+    },
+    setHotkey(data) {
+      setShortcutRecording(false)
+      return shortcutManager.setHotkey(data?.hotkey)
+    },
+    setAutoUpdate(data) {
+      return updater.setAutoCheck(Boolean(data))
+    },
+    async setMcpBridge(data) {
+      if (data !== true) cancelExternalMcpTask()
+      return await bridge.setDiscovery(data === true)
+    },
+    async applyUpdate() {
+      const outcome = await applyUpdate()
+      if (outcome?.action === 'deferred') throw Error('请先结束当前任务或录音，再重试更新')
+      return updater.status()
+    },
+    revealMacApp() {
+      // Reveal the running bundle, never a path supplied by the renderer.
+      if (macBundle) shell.showItemInFolder(macBundle)
+    },
+    async openSettings(data) {
+      if (process.platform === 'win32' && data === 'microphone')
+        await shell.openExternal('ms-settings:privacy-microphone')
+      if (process.platform === 'darwin' && Object.hasOwn(MAC_SETTINGS_URLS, data))
+        await shell.openExternal(MAC_SETTINGS_URLS[data])
+      if (
+        process.platform === 'darwin' &&
+        typeof data === 'string' &&
+        Object.values(MAC_SETTINGS_URLS).includes(data)
+      ) {
+        await shell.openExternal(data)
+      }
+    },
+    async openApiKeys(data) {
+      if (data === 'openai') await shell.openExternal('https://platform.openai.com/api-keys')
+      if (data === 'deepseek') await shell.openExternal('https://platform.deepseek.com/api_keys')
+      if (data === 'gemini') await shell.openExternal('https://aistudio.google.com/apikey')
+      if (data === 'anthropic') await shell.openExternal('https://console.anthropic.com/settings/keys')
+      if (data === 'openrouter') await shell.openExternal('https://openrouter.ai/keys')
+      if (data === 'nvidia') await shell.openExternal('https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b')
+    },
+    cancelLocalGuide() {
+      localGuide?.abort()
+      return
+    },
+    async localGuide(data) {
+      if (localGuide || control || selecting || session.task || sharedLive) throw Error('请先结束当前任务')
+      const { signal } = localGuide = new AbortController()
+      try {
+        return await guideLocalModel(data, signal, {
+          sample: () => sampleToolbar(electron.nativeImage),
+          async choose({ ram, disk, vram, unified }, choices, status) {
+            const info = [
+              'RAM ' + ram.toFixed(1) + ' GiB · ' + (unified ? 'Unified' : vram ? 'VRAM ' + vram.toFixed(1) + ' GiB' : 'VRAM ?') +
+                ' · Disk ~' + disk.toFixed(1) + ' GB',
+              'Qwen3-VL 2B / 4B / 8B · ~1.9 / 3.3 / 6.2 GB',
+              ...(!choices.length ? fittingTiers({ ram, disk }).map(c => c.tag + ' · ' + c.use) : []),
+              ...choices.map(c => c.model + ' · ' + c.use + ' · ' + (c.gpu ? 'GPU' : 'CPU') + ' · ~' + c.gb + ' GB'),
+              status === 'unavailable' ? 'Start the local service manually · 请手动启动本机服务' :
+                choices.length ? 'Test a synthetic toolbar only · 仅测试合成工具栏，下载将联网' :
+                  'Free memory or disk, or load a small local model · 请释放内存或磁盘，或手动加载小模型',
+            ]
+            const { response } = await dialog.showMessageBox(win, {
+              message: data + ' · Available resources / 可用资源', detail: info.join('\n'),
+              buttons: ['Cancel', ...choices.map(c => (c.download ? 'Download + test ' : 'Test ') + c.model)],
+              defaultId: 0, cancelId: 0, signal,
+            })
+            if (control || selecting || session.task || sharedLive) return -1
+            return response - 1
+          },
+        })
+      } finally {
+        localGuide = null
+      }
+    },
+  }
+}
+
+function modelsControls() {
   let probing = false
   let verifiedLocal = null
   // Bind a successful image test to this exact connection without retaining the key.
   const localProbeId = ({ provider, baseUrl, model, token }) =>
     digest(JSON.stringify([provider, baseUrl, model, token]))
-  let discovering = null, localGuide
+  let discovering
+
+  async function testProvider(data, op) {
+    if (control || selecting) throw Error('请先退出桌面控制')
+    if (probing) return 'busy'
+    probing = true
+    try {
+      if (op === 'testQwenConnection') {
+        if (!data && !config.qwenLive) return base.qwenError || 'key'
+        return await probeQwenConnection(data, config.qwenLive)
+      }
+      verifiedLocal = null
+      const code = await probeConnection(data)
+      if (code === 'vision' && (data.provider === 'ollama' || data.provider === 'lmstudio')) {
+        verifiedLocal = localProbeId(data)
+      }
+      return code
+    } finally {
+      probing = false
+    }
+  }
+
+  function changeQwenConnection(data, op) {
+    if (control || selecting || activeLive()) throw Error('请先退出桌面控制并断开实时会话')
+    if (op === 'saveQwenConnection') qwenSetup.save(data)
+    else if (op === 'unlockQwenConnection') qwenSetup.unlock()
+    else qwenSetup.clear()
+    syncDeciders(setup.config)
+    return capabilities()
+  }
+
+  async function changeConnection(data, op) {
+    if (control || selecting) throw Error('请先退出桌面控制')
+    if (op === 'saveConnection' && (data.provider === 'ollama' || data.provider === 'lmstudio') &&
+        verifiedLocal !== localProbeId(data)) throw Error('Test this local model with an image before saving.')
+    verifiedLocal = null
+    closeCodexRuntime()
+    if (op === 'saveConnection') setup.save(data)
+    else if (op === 'unlockConnection') setup.unlock()
+    else setup.clear()
+    syncDeciders(setup.config)
+    await configure({ ...defaults }, false)
+    return capabilities()
+  }
+
+  async function loadVoice(data, op) {
+    if (installing) return await installing
+    // A reloaded window may rejoin a download, but must never start one.
+    const mode = typeof data === 'string' ? data : data?.mode
+    if (mode === 'watch') return speechStatus()
+    const pack = parseSpeechPackId(data?.pack ?? speechPack ?? DEFAULT_SPEECH_PACK)
+    if (!pack) throw Error('不支持的语音包')
+    if (resolveVoicePack(pack, speechResolveOpts())) return speechStatus()
+    if (selecting || config.voicePath) throw Error('请检查语音包路径')
+    const source = op === 'importVoice' ? 'offline' : mode === 'mirrors' ? 'mirrors' : 'direct'
+    voiceProgress = source === 'offline' ? null : ''
+    installing = installSpeechPack(source, pack, {
+      sourceId: typeof data?.sourceId === 'string' ? data.sourceId : undefined,
+      resume: data?.resume !== false,
+    }).finally(() => {
+      installing = null
+      voiceProgress = ''
+    })
+    return await installing
+  }
+
+  return {
+    async discoverLocalModels() {
+      if (control || selecting) throw Error('请先退出桌面控制')
+      if (!discovering) {
+        discovering = discoverLocalModels().finally(() => {
+          discovering = null
+        })
+      }
+      return await discovering
+    },
+    reloadLanguage() {
+      if (control || selecting) return
+      dispose()
+      session.config = { ...defaults }
+      // The renderer cannot navigate. Reload only the existing packaged window.
+      win.webContents.reload()
+    },
+    async codexPrepare(data) {
+      if (control || selecting) throw Error('请先退出桌面控制')
+      if (!codexBootstrap) return { ok: false, code: 'unsupportedPlatform' }
+      const res = await codexBootstrap.prepare({
+        useMirrors: data === 'mirrors',
+        onProgress: (progress) => send('codexProgress', progress),
+      })
+      return res.ok
+        ? { ok: true, version: res.version, source: res.source, tag: res.tag }
+        : { ok: false, code: res.code || 'downloadFailed', offerMirrors: res.offerMirrors === true }
+    },
+    async codexImportArchive() {
+      if (control || selecting) throw Error('请先退出桌面控制')
+      if (!codexBootstrap) return { ok: false, code: 'unsupportedPlatform' }
+      const asset = codexBootstrap.assetInfo()
+      const extensions = asset?.archiveType === 'zip' ? ['zip'] : ['gz', 'tgz']
+      const picked = await dialog.showOpenDialog(win, {
+        properties: ['openFile'],
+        filters: [{ name: 'Codex Archive', extensions }],
+      })
+      if (picked.canceled || !picked.filePaths?.[0]) return { ok: false, code: 'cancelled' }
+      const res = await codexBootstrap.importArchive(picked.filePaths[0], {
+        onProgress: (progress) => send('codexProgress', progress),
+      })
+      return res.ok
+        ? { ok: true, version: res.version, source: res.source, tag: res.tag }
+        : { ok: false, code: res.code || 'checksumMismatch' }
+    },
+    codexCancelPrepare() {
+      return codexBootstrap ? codexBootstrap.cancel() : false
+    },
+    async codexStatus() {
+      return await readCodexStatus()
+    },
+    async codexLogin() {
+      if (control || selecting) throw Error('请先退出桌面控制')
+      return await startCodexLogin({
+        onAuthUrl: (url) => shell.openExternal(url),
+      })
+    },
+    codexCancelLogin() {
+      return cancelCodexLogin()
+    },
+    testConnection: testProvider,
+    testQwenConnection: testProvider,
+    clearQwenConnection: changeQwenConnection,
+    saveQwenConnection: changeQwenConnection,
+    unlockQwenConnection: changeQwenConnection,
+    clearConnection: changeConnection,
+    saveConnection: changeConnection,
+    unlockConnection: changeConnection,
+    installVoice: loadVoice,
+    importVoice: loadVoice,
+  }
+}
+
+function displayControls() {
+  return {
+    displays() {
+      return listDisplays(screen)
+    },
+    async selectRegion(data) {
+      return await chooseRegion(data)
+    },
+    layout(data) {
+      if ((control || standby) && Number.isFinite(data)) {
+        const area = (control?.display ?? screen.getPrimaryDisplay()).workArea
+        const bounds = win.getBounds()
+        const height = Math.min(area.height, Math.max(82, Math.ceil(data)))
+        if (height !== bounds.height) {
+          applyPanelBounds(win, {
+            ...bounds,
+            height,
+            y: Math.min(bounds.y, area.y + area.height - height),
+          })
+          refreshPanelOrder()
+        }
+      }
+    },
+    anchors(data) {
+      geometry = data
+      practiceReady = true
+      warmSpeech(session.config.speed)
+    },
+    async configure(data) {
+      await configure(data)
+    },
+    async localAxSnapshot(data) {
+      return await localAx.snapshot(data && typeof data === 'object' ? data : {})
+    },
+    async localAxHitTest(data) {
+      return await localAx.hitTest(data && typeof data === 'object' ? data : {})
+    },
+    localAxState() {
+      return localAx.getCached()
+    },
+    localAxClear() {
+      localAx.clear()
+      return true
+    },
+  }
+}
+
+function tasksControls() {
+  async function submitTask(data, op) {
+    if (typeof data === 'string' && /^\s*\/tutorial\b/i.test(data)) {
+      const input = data.trim().slice('/tutorial'.length).trim()
+      if (!input) {
+        await dialog.showMessageBox(win, { message: tutorialHelp })
+        return
+      }
+      if (!control || sharedLive || selecting || op === 'liveSubmit') throw Error('请在单次桌面模式中使用教程')
+      const tutorial = parseTutorial(input)
+      if (session.task || !session.config.guide) throw Error('请先结束任务并开启只标注模式')
+      supersedeSpeech()
+      return session.startTutorial(tutorial.title, tutorialReader(tutorial))
+    }
+    if (typeof data === 'string' && /^\s*\/target\b/i.test(data)) {
+      const args = data.trim().match(/^\/target\s+([^|\r\n]{1,80})\|([^|\r\n]{1,160})$/i)
+      if (!args || op !== 'submit' || !control || sharedLive || selecting || mic || ptt.isActive())
+        throw Error('/target Save | right panel')
+      supersedeSpeech()
+      return session.submitTarget(args[1].trim(), args[2].trim())
+    }
+    if (typeof data === 'string' && (/^\s*\/app\b/i.test(data) || layoutCommand(data))) return await arrangeWindow(data)
+    if (typeof data === 'string' && /^\s*\/undo\b/i.test(data)) {
+      if (data.trim().toLowerCase() !== '/undo' || op !== 'submit') throw Error('请输入 /undo')
+      return await undoLast()
+    }
+    if (typeof data === 'string' && /^\s*\/mcp\b/i.test(data)) {
+      if (op !== 'submit' || session.task || sharedLive) throw Error('请先结束当前任务或实时会话')
+      return await manageMcp(data.trim().slice(4).trim().toLowerCase())
+    }
+    if (typeof data === 'string' && /^\s*\/prefs\b/i.test(data)) return await managePreferences(data)
+    if (typeof data === 'string' && /^\s*\/notes-search\b/i.test(data)) {
+      if (op !== 'submit') throw Error('请在单次模式使用')
+      return await backgroundNotes(data.trim().slice('/notes-search'.length).trim())
+    }
+    if (typeof data === 'string' && /^\s*\/(?:watch|提醒)/i.test(data)) {
+      const { region, ocrLang } = session.config
+      const owner = control
+      if (!owner || !region || sharedLive || selecting) throw Error('请先关闭实时会话并框选状态栏')
+      supersedeSpeech()
+      return session.observeRegion(async (signal) => {
+        function check() {
+          signal.throwIfAborted()
+          if (owner !== control || region !== session.config.region || trayController?.captureBlocked())
+            throw Error('共享范围已更改')
+        }
+        const result = await watchRegion(data, signal, {
+          capture: (s) => { check(); return image(s) },
+          scan: (frame, s) => ocr.scan(frame, s, ocrLang),
+        })
+        check()
+        const body = { success: '选区出现成功文字', failure: '选区出现失败文字', timeout: '选区提醒已超时' }[result]
+        if (electron.Notification.isSupported()) new electron.Notification({ title: 'Open Skydive', body }).show()
+        return body
+      })
+    }
+    if (typeof data === 'string' && /^\s*\/budget\b/i.test(data)) {
+      if (op !== 'submit' || sharedLive || session.config.mode !== 'vision' || mic || ptt.isActive())
+        throw Error('请在单次或双脑视觉模式下用文字设置任务预算')
+      const options = parseBudget(data)
+      supersedeSpeech()
+      return session.budgetCommand(options)
+    }
+    if (op === 'liveSubmit' || session.config.mode === 'qwen-live') {
+      const live = sharedLive
+      if (!live?.ready || !live.protocol) throw Error('请先在设置中连接千问实时会话')
+      if (typeof data !== 'string' || !data.trim() || data.length > 2500) throw Error('请输入 1 到 2500 个字符')
+      if (/^(停止|取消|stop|cancel)$/i.test(data.trim())) return live.interrupt('user_interrupt')
+      return await live.protocol.submit(data.trim())
+    }
+    if (typeof data === 'string') {
+      supersedeSpeech({ pause: session.isFollowUp(data) })
+      activeLive()?.interrupt('superseded')
+      await routeFinalUtterance(data, { voice: false })
+    }
+  }
+
+  return {
+    submit: submitTask,
+    liveSubmit: submitTask,
+  }
+}
+
+function workflowsControls() {
+  return {
+    workflowList() {
+      return workflowStore ? workflowStore.list() : []
+    },
+    demoStart() {
+      checkDesktopStart()
+      if (trayController?.captureBlocked() || !control?.capabilities.pointerButtons || !control.capabilities.focusTracking ||
+          !session.config.localAx || session.task || sharedLive || selecting || mic || ptt.isActive() || demonstration)
+        throw Error('请停止任务并开启桌面本地控件读取')
+      demonstration = demonstrate(localAx, status => send('demonstration', status))
+      control.events.demonstrate = demonstration.sample
+      send('demonstration', { count: 0 })
+    },
+    demoFinish() {
+      if (!demonstration) throw Error('录制已结束')
+      try {
+        return demonstration.finish()
+      } finally {
+        endDemo()
+      }
+    },
+    workflowLastDraft() {
+      return session.lastCompletedTask ? extractWorkflowDraft(session.lastCompletedTask) : null
+    },
+    workflowSave(data) {
+      if (!workflowStore) throw Error('工作流存储未初始化')
+      const saved = workflowStore.save(data)
+      send('workflowsChanged', workflowStore.list())
+      return saved
+    },
+    workflowDelete(data) {
+      if (!workflowStore) throw Error('工作流存储未初始化')
+      const removed = workflowStore.remove(data)
+      send('workflowsChanged', removed.workflows)
+      return removed
+    },
+    workflowExport(data) {
+      if (!workflowStore) throw Error('工作流存储未初始化')
+      return workflowStore.exportJson(Array.isArray(data) ? data : data ? [data] : null)
+    },
+    workflowImport(data) {
+      if (!workflowStore) throw Error('工作流存储未初始化')
+      const { json, expected } = requireReviewedImport(data)
+      const imported = workflowStore.importJson(json, { expected })
+      send('workflowsChanged', imported.workflows)
+      return imported
+    },
+    workflowRun(data) {
+      if (!workflowRunner) throw Error('工作流运行器未初始化')
+      supersedeSpeech()
+      activeLive()?.interrupt('superseded')
+      const res = data?.fromPending
+        ? workflowRunner.submitPendingParams({
+            id: data.id,
+            params: data.params,
+            voice: data.voice === true,
+          })
+        : workflowRunner.trigger(data?.id, {
+            providedParams: data?.params || {},
+            voice: data?.voice === true,
+            source: data?.source || 'ui',
+          })
+      return {
+        status: res.status,
+        workflow: res.workflow,
+        ...(res.missing ? { missing: res.missing } : {}),
+        voice: res.voice === true,
+      }
+    },
+    workflowDisambiguate(data) {
+      if (!data?.candidateId) throw Error('请选择要操作的目标控件')
+      session.resolveWorkflowDisambiguation(data.candidateId)
+      return { ok: true }
+    },
+    workflowCancelPending() {
+      workflowRunner?.cancelPendingParams()
+      return { ok: true }
+    },
+  }
+}
+
+function sharingControls() {
+  return {
+    controlNumbers(data) {
+      grid.clear()
+      return session.changeControlNumbers(data?.action)
+    },
+    async openVerifiedSource(data) {
+      if (
+        typeof data === 'string' &&
+        isSafeVerifiedSourceUrl(data, {
+          allowLoopbackHttp: Boolean(session.config.backgroundBrowserAllowLoopback),
+        }) &&
+        session.state.backgroundResult?.sources?.some((s) => s.url === data)
+      ) {
+        await shell.openExternal(data)
+      }
+    },
+    async windowShare(data) {
+      if (data.action === 'close') return endWindowShare()
+      if (data.action === 'list') {
+        endWindowShare()
+        const settings = session.config
+        const connection = config
+        const slot = settings.modelSlot
+        const handoff = data.handoff === true
+        if (!handoff && (settings.mode !== 'vision' || !['primary', 'alternate', 'chat'].includes(slot) || settings.localOcr))
+          throw Error('Select a Single vision connection (Responses or Chat) with OCR off')
+        const provider = handoff ? null : selectModel(config, slot)
+        if (settings.brain === 'dual' || settings.desktop || process.platform === 'linux')
+          throw Error('Use Single on the practice canvas on macOS or Windows')
+        windowViewer = windowShare({
+          sources: options => electron.desktopCapturer.getSources(options),
+          ownId: win.getMediaSourceId(), bitmap: electron.nativeImage,
+          plan: handoff ? null : nativePlanner(slot, provider),
+          model: handoff ? 'Codex' : provider.model,
+          handoff: handoff && {
+            async choose() {
+              const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+                title: 'Codex · 选择可信项目', properties: ['openDirectory'],
+              })
+              return canceled ? null : realpathSync(filePaths[0])
+            },
+            async send(project, prompt, frame, signal) {
+              if (realpathSync(project) !== project) throw Error('项目路径已变化')
+              return handoffToCodex(project, prompt, frame, signal)
+            },
+          },
+          allowed: () => {
+            checkDesktopStart()
+            return !control && !sharedLive && !selecting && !session.task && !mic && !ptt.isActive() &&
+              !trayController?.captureBlocked() && settings === session.config && connection === config
+          },
+          privacy: {
+            gate: privacyGate,
+            platform: process.platform,
+            sessionType: axSessionType(),
+          },
+        })
+      }
+      if (!windowViewer) throw Error('Window sharing ended')
+      return await windowViewer.request(data)
+    },
+    yieldCancel(data) {
+      yieldController.cancel('user-cancelled', { yieldId: data?.yieldId })
+      return { ok: true, state: publicYieldState(yieldController.getState()) }
+    },
+    yieldState() {
+      return publicYieldState(yieldController.getState())
+    },
+  }
+}
+
+function privacyControls() {
+  return {
+    appPolicyState() {
+      return { snapshot: appPolicyStore ? appPolicyStore.snapshot() : { revision: 0, rules: [], corrupted: false, canUndo: false } }
+    },
+    appPolicyApps() {
+      return discoverLocalApps({ platform: process.platform })
+    },
+    appPolicySet(data) {
+      if (!appPolicyStore) throw Error('应用隐私策略未初始化')
+      return appPolicyStore.setRule(data)
+    },
+    appPolicyRemove(data) {
+      if (!appPolicyStore) throw Error('应用隐私策略未初始化')
+      return appPolicyStore.removeRule(typeof data === 'string' ? data : data?.key)
+    },
+    appPolicyUndo() {
+      if (!appPolicyStore) throw Error('应用隐私策略未初始化')
+      return appPolicyStore.undo()
+    },
+    appPolicyRecover() {
+      if (!appPolicyStore) throw Error('应用隐私策略未初始化')
+      return appPolicyStore.recover()
+    },
+    privacyStatus() {
+      return privacyStatusSnapshot()
+    },
+    async macBackground(data) {
+      const actionName = data?.action
+      if (actionName === 'capabilities') return macBg.capabilities()
+      if (actionName === 'diagnose') return macBg.diagnose(data?.request)
+      if (actionName === 'stopWorkflow' || actionName === 'workflow') return await macWorkflow.handle(data)
+      if (macWorkflow.active) throw Error('后台工作流正在运行')
+      if (actionName === 'perform') {
+        const owner = await confirmNativeOperation(data)
+        const signal = owner.abortController.signal
+        return await macBg.perform(data?.request, { signal })
+      }
+      if (actionName === 'notesSearch') {
+        const owner = await confirmNativeOperation(data)
+        const signal = owner.abortController.signal
+        return await searchNotesBackground(String(data?.query || ''), {
+          scope: () => {
+            if (owner !== control || owner.closed) throw Error('桌面授权已变化')
+            owner.assertDisplay()
+            return { area: owner.area, front: owner.focusToken() }
+          },
+          signal,
+          policy: {
+            rules: appPolicyStore?.snapshot?.() ?? { revision: 0, rules: [] },
+            getRevision: () => appPolicyStore?.snapshot?.()?.revision ?? 0,
+            matchAppPolicy,
+          },
+        })
+      }
+      throw Error('不支持的后台原生操作')
+    },
+    async isolatedWorkflow(data) {
+      if (data?.action === 'stop') {
+        isolatedWorkflow.stop('user-stopped')
+        return { ok: true }
+      }
+      if (data?.action === 'capabilities') {
+        return isolatedWorkflow.capabilities()
+      }
+      if (data?.action === 'start') {
+        supersedeSpeech()
+        activeLive()?.interrupt('superseded')
+        return await session.runIsolatedWorkflow({
+          workflow: data.workflow,
+          backend: 'isolated-browser',
+          actionLimit: data.actionLimit === undefined ? 3 : data.actionLimit,
+          stepCap: data.stepCap,
+        })
+      }
+      throw Error('Unsupported isolatedWorkflow action')
+    },
+  }
+}
+
+function shortcutsControls() {
+  return {
+    quickActionList() {
+      return quickActionStore ? quickActionStore.list() : []
+    },
+    quickActionSave(data) {
+      if (!quickActionStore) throw Error('快捷动作存储未初始化')
+      const saved = quickActionStore.save(data)
+      trayController?.refreshMenu()
+      send('quickActionsChanged', quickActionStore.list())
+      return saved
+    },
+    quickActionDelete(data) {
+      if (!quickActionStore) throw Error('快捷动作存储未初始化')
+      const id = typeof data === 'string' ? data : data?.id
+      const res = quickActionStore.remove(id)
+      trayController?.refreshMenu()
+      send('quickActionsChanged', res.actions)
+      return res
+    },
+    quickActionTogglePin(data) {
+      if (!quickActionStore) throw Error('快捷动作存储未初始化')
+      const updated = quickActionStore.togglePin(data?.id, data?.pinned)
+      trayController?.refreshMenu()
+      send('quickActionsChanged', quickActionStore.list())
+      return updated
+    },
+    quickActionRun(data) {
+      if (!quickActionRunner) throw Error('快捷动作运行器未初始化')
+      supersedeSpeech()
+      activeLive()?.interrupt('superseded')
+      return quickActionRunner.trigger(data?.id, {
+        providedValues: data?.values || {},
+        clipboardText: data?.clipboardText || '',
+        voice: data?.voice === true,
+        source: data?.source || 'ui',
+      })
+    },
+    quickActionSubmitForm(data) {
+      if (!quickActionRunner) throw Error('快捷动作运行器未初始化')
+      return quickActionRunner.submitPendingForm(data)
+    },
+    quickActionCancelPending(data) {
+      return quickActionRunner ? quickActionRunner.cancelPending(data?.reason || 'ui-cancel') : { cancelled: false }
+    },
+    async quickActionReadClipboard() {
+      if (!quickActionRunner) throw Error('快捷动作运行器未初始化')
+      return await quickActionRunner.readClipboardForPreview()
+    },
+    quickActionResumePermission(data) {
+      if (!quickActionRunner) throw Error('快捷动作运行器未初始化')
+      return quickActionRunner.resumeAfterPermissionRestore(data?.token)
+    },
+  }
+}
+
+function memoryControls() {
+  return {
+    sessionMemory(data) {
+      if (!sessionMemoryControl) throw Error('SESSION_MEMORY_STORAGE_UNAVAILABLE')
+      if (data?.action === 'status') return sessionMemoryControl.status()
+      if (data?.action === 'setEnabled' && typeof data.enabled === 'boolean')
+        return sessionMemoryControl.setEnabled(data.enabled)
+      if (data?.action === 'clear') {
+        stopLive('reset')
+        stopMic('reset')
+        return sessionMemoryControl.clear()
+      }
+      if (data?.action === 'restore') return sessionMemoryControl.restore()
+      throw Error('SESSION_MEMORY_INVALID_PREFERENCE')
+    },
+    taskMemory(data) {
+      if (!taskMemory) throw Error('TASK_MEMORY_UNAVAILABLE')
+      if (data?.action === 'status') return taskMemory.status()
+      if (data?.action === 'setEnabled') return taskMemory.setEnabled(data.enabled)
+      if (data?.action === 'add') return taskMemory.add(data.draft)
+      if (data?.action === 'edit') return taskMemory.edit(data.draft)
+      if (data?.action === 'remove') return taskMemory.remove(data.id)
+      if (data?.action === 'clearAll') return taskMemory.clearAll()
+      if (data?.action === 'attach') return taskMemory.attach(data)
+      if (data?.action === 'detach') return taskMemory.detach()
+      throw Error('TASK_MEMORY_INVALID')
+    },
+    preferences(data) {
+      if (!preferences) throw Error('偏好存储未初始化')
+      if (data?.action === 'snapshot') {
+        const recovery = preferences.recoveryState()
+        if (recovery) return recovery
+      }
+      const active = activeApplication()
+      const { action: prefAction, scope, app: targetApp, index, note, enabled, proposal, confirmed } = data || {}
+      if (prefAction === 'snapshot') return preferencesPanelState(active)
+      if (prefAction === 'add') preferences.add({ scope, app: targetApp || active?.app, note })
+      else if (prefAction === 'edit') preferences.update({ scope, app: targetApp || active?.app, index, note, expectedNotes: data.expectedNotes })
+      else if (prefAction === 'remove') preferences.remove({ scope, app: targetApp || active?.app, index })
+      else if (prefAction === 'clear') preferences.clear({ scope, app: targetApp || active?.app })
+      else if (prefAction === 'undo') preferences.undo()
+      else if (prefAction === 'skipOnce') preferences.setSkipOnce(enabled === true)
+      else if (prefAction === 'confirmProposal') {
+        preferences.applyProposal(proposal, {
+          confirmed: confirmed === true,
+          activeApp: active,
+          editedNote: note,
+          editedScope: scope,
+        })
+      } else if (prefAction === 'recover') preferences.recover()
+      else throw Error('未知的偏好操作')
+      const snap = preferencesPanelState(active)
+      send('preferencesState', snap)
+      return snap
+    },
+  }
+}
+
+function widgetsControls() {
+  return {
+    capsuleMode(data) {
+      if (!capsuleShell) return null
+      if (data === 'capsule') return capsuleShell.narrowToCapsule().state
+      if (data === 'panel') return capsuleShell.expandToPanel().state
+      if (data === 'tray') return capsuleShell.hideToTray('renderer-capsule-tray')
+      return capsuleShell.toggleCapsuleMode().state
+    },
+    capsuleLayout(data) {
+      if (!capsuleShell) return null
+      return capsuleShell.resizeForContent({
+        contentHeight: Number(data?.height) || 0,
+        popoverOpen: Boolean(data?.popoverOpen),
+        popoverHeight: Number(data?.popoverHeight) || 0,
+        width: Number(data?.width) || null,
+      })
+    },
+    capsulePrefs(data) {
+      if (!capsuleLayout) return null
+      return capsuleLayout.setPreferences(data)
+    },
+    capsuleStatus() {
+      return capsuleShell ? capsuleShell.getState() : null
+    },
+    companionConfig(data) {
+      return saveCompanionConfig(data)
+    },
+    companionState() {
+      return { config: companionConfig, placement: computeCurrentCompanionPlacement() }
+    },
+    companionTogglePanel() {
+      return capsuleShell ? capsuleShell.wake() : trayController?.reveal?.() ?? false
+    },
+    companionClickThrough(data) {
+      return saveCompanionConfig({ clickThrough: Boolean(data?.passThrough) })
+    },
+    async oneShotGuide(data) {
+      if (!oneShotGuide) throw Error('一次性引导未初始化')
+      const { action: gAction, goal, question, instruction, id, reason, entry, mode, language } = data || {}
+      const uiLang = language || updateLanguage
+      if (gAction === 'teachNext') return await oneShotGuide.teachNext({ goal, entry, language: uiLang })
+      if (gAction === 'resume') return await oneShotGuide.resume({ entry })
+      if (gAction === 'suggestWindow') return await oneShotGuide.askWindowSuggestions({ question, entry, language: uiLang })
+      if (gAction === 'fromSelection') return await oneShotGuide.startFromSelection({ instruction, entry, mode, language: uiLang })
+      if (gAction === 'chooseSuggestion') return await oneShotGuide.chooseSuggestion(id, { language: uiLang })
+      if (gAction === 'stop') return oneShotGuide.stop(reason || 'user_cancelled')
+      return oneShotGuide.getState()
+    },
+    micState(data) {
+      const ev = data?.event
+      const run = Number.isInteger(data?.run) ? data.run : voiceRun
+      if (ev === 'opened') {
+        voiceReadiness.markMicOpened(run, {
+          deviceId: data?.deviceId,
+          label: data?.label,
+          muted: Boolean(data?.muted),
+          trackCount: Number.isInteger(data?.trackCount) ? data.trackCount : 1,
+        })
+      } else if (ev === 'muted') {
+        voiceReadiness.markTrackMuted(run, true)
+      } else if (ev === 'unmuted') {
+        voiceReadiness.markTrackMuted(run, false)
+      } else if (ev === 'reconnecting') {
+        voiceReadiness.markReconnecting(run, data?.reason || 'device-lost')
+        stableFinal.reset('device-lost')
+      } else if (ev === 'reconnected') {
+        voiceReadiness.markReconnected(run, {
+          deviceId: data?.deviceId,
+          label: data?.label,
+          muted: Boolean(data?.muted),
+          trackCount: Number.isInteger(data?.trackCount) ? data.trackCount : 1,
+        })
+      } else if (ev === 'disconnected' || ev === 'error') {
+        voiceReadiness.markDeviceDisconnected(run, data?.reason || data?.errorMessage || ev)
+        stableFinal.reset('device-lost')
+      }
+      return voiceReadiness.snapshot()
+    },
+  }
+}
+
+function documentsControls() {
+  return {
+    async documentTools(data) {
+      if (data?.action === 'close') {
+        documentTools?.cancelActive?.()
+        return { closed: true }
+      }
+      return await ensureDocumentTools().handleRequest(data)
+    },
+    nativeOpsCapabilities() {
+      return nativeOperationCapabilities()
+    },
+    async nativeOps(data) {
+      const owner = await confirmNativeOperation(data)
+      const deps = {
+        platform: process.platform,
+        control: owner,
+        matchAppPolicy,
+        getPolicy: () => appPolicyStore?.snapshot?.() ?? { revision: 0, rules: [] },
+        getPolicyRevision: () => appPolicyStore?.snapshot?.()?.revision ?? 0,
+        assertUnlocked: () => owner.assertUnlocked(),
+        signal: owner.abortController.signal,
+        allowedRoots: data?.files,
+      }
+      const expectedPolicyRevision = deps.getPolicyRevision()
+      const nativeAction = data?.action
+      if (nativeAction === 'fileDrop') {
+        return await performFileDrop(
+          {
+            ...data,
+            area: control.area,
+            panels: win && !win.isDestroyed() ? [win.getBounds()] : [],
+            protectedRects: session.task?.axContext?.protectedRects ?? [],
+            expectedPolicyRevision,
+          },
+          deps,
+        )
+      }
+      if (nativeAction === 'selectMenu') {
+        return await selectMenuItem({ ...data, expectedPolicyRevision }, deps)
+      }
+      if (nativeAction === 'navigatePopup') {
+        return await navigatePopupMenu({ ...data, expectedPolicyRevision }, deps)
+      }
+      if (nativeAction === 'openFileDialog') {
+        return await openFileViaDialog({ ...data, expectedPolicyRevision }, deps)
+      }
+      if (nativeAction === 'saveFileDialog') {
+        return await saveFileViaDialog(
+          { ...data, overwrite: data?.overwrite === 'confirmed' ? 'confirmed' : false, expectedPolicyRevision },
+          deps,
+        )
+      }
+      if (nativeAction === 'commitEdit') {
+        return await commitAndVerifyEdit({ ...data, expectedPolicyRevision }, deps)
+      }
+      if (nativeAction === 'verifyClose') {
+        return await verifyAfterWindowClose({ ...data, expectedPolicyRevision }, deps)
+      }
+      throw Error('不支持的原生文件操作')
+    },
+    async calendar(data) {
+      if (data?.action === 'close' || data?.action === 'cancel') {
+        endCalendarSession(data?.reason || 'closed')
+        return { status: 'cancelled' }
+      }
+      if (!calendarSession || data?.action === 'extract' || data?.action === 'preview') {
+        endCalendarSession('replaced')
+        const settings = session.config
+        const connection = config
+        calendarSession = createCalendarSession({
+          saveFile: createIcsSaveHandler({ dialog, win }),
+          allowed: () =>
+            !selecting &&
+            !trayController?.captureBlocked() &&
+            settings === session.config &&
+            connection === config,
+        })
+      }
+      return await calendarSession.request(data)
+    },
+  }
+}
+
+function reasoningControls() {
+  return {
+    setModelEffort(data) {
+      requestedEffort = typeof data?.requested === 'string' ? data.requested : 'auto'
+      session.config = { ...session.config, effort: requestedEffort }
+      const payload = { ...currentEffortResolution(), localDual: localDualScheduler?.snapshot?.() ?? null }
+      send('modelEffortChanged', payload)
+      return payload
+    },
+    getModelEffortState() {
+      return { ...currentEffortResolution(), localDual: localDualScheduler?.snapshot?.() ?? null }
+    },
+    resetLocalDualHealth() {
+      localDualScheduler?.resetHealth?.()
+      const payload = { ...currentEffortResolution(), localDual: localDualScheduler?.snapshot?.() ?? null }
+      send('modelEffortChanged', payload)
+      return { ok: true, localDual: payload.localDual }
+    },
+  }
+}
+
+function actionsControls() {
+  return {
+    async trialRunScroll(data) {
+      if (!control || control.closed || !session.config.desktop || session.config.dryRun || session.config.guide) {
+        throw Error('请先开启真实桌面控制后再实际执行')
+      }
+      supersedeSpeech()
+      activeLive()?.interrupt('superseded')
+      const activeControl = control
+      const capture = async (signal) => {
+        if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('screen') !== 'granted') return null
+        const { frame } = await captureMaskedWithMeta(signal, false)
+        return digest(frame)
+      }
+      return await runTrialScroll(session, activeControl, data, capture, async dy => {
+        const { response } = await dialog.showMessageBox(win, {
+          signal: activeControl.abortController.signal,
+          buttons: ['Cancel', dy < 0 ? 'Scroll up' : 'Scroll down'],
+          defaultId: 0,
+          cancelId: 0,
+          message: 'Scroll at the center of the shared area?',
+          detail: 'Wayland cannot identify the window there. Check which app is under that point before each scroll, including a reverse scroll.',
+        })
+        return response === 1 && activeControl === control
+      })
+    },
+    erase() {
+      grid.clear()
+      controlNumbers.invalidate('cleared')
+      mark({ name: 'clear' })
+    },
+    stop() {
+      endWindowShare()
+      yieldController?.noteHardStop?.('user-stopped')
+      followUpRouter?.cancel?.('user-stopped', { pauseIfActive: false })
+      oneShotGuide?.stop?.('user-stopped')
+      quickActionRunner?.cancelPending?.('user-stopped')
+      endCalendarSession('user-stopped')
+      documentTools?.cancelActive?.()
+      isolatedWorkflow.stop('user-stopped')
+      pendingPortal?.abort()
+      controlNumbers.invalidate('stopped')
+      stopLive('stop')
+      stopMic('stop')
+      session.stop()
+      mark({ name: 'clear' })
+    },
+    escape() {
+      pendingPortal?.abort()
+      // Desktop Escape is handled independently by the hardware poll when available.
+      if (!control || !control.capabilities?.keyState) escapeSession()
+    },
+    exit() {
+      exitControl()
+    },
+    async mic(data) {
+      if (data && typeof data === 'object') {
+        if (data.action === 'mute') {
+          stopMic('ipc-stop', { mute: true })
+          return
+        }
+        if (data.action === 'commit') return await commitPttMic(data.pttId)
+        if (data.action === 'cancel') {
+          if (!ptt.isActive() || ptt.currentId() !== data.pttId) return { cancelled: false }
+          stopMic(data.reason || 'ptt-cancel')
+          return { cancelled: true }
+        }
+        if (data.ptt === true) {
+          return await startMic({ ptt: true, pttId: data.pttId })
+        }
+      }
+      if (data === true || data === 'studio') return await startMic(data === 'studio')
+      stopMic('ipc-stop')
+    },
+  }
+}
+
+function systemControls() {
+  return {
+    setTrayPreferences(data) {
+      return trayController ? trayController.setPreferences(data) : null
+    },
+    hideToTray() {
+      return trayController ? trayController.hideToTray('renderer-hide') : false
+    },
+    trayStatus() {
+      return trayController ? trayController.status() : null
+    },
+    getShortcuts() {
+      return {
+        shortcuts: shortcutManager ? shortcutManager.status() : null,
+        globalPtt: globalPttController
+          ? globalPttController.capability()
+          : detectGlobalPttCapability({ platform: process.platform, env: process.env }),
+        hotkey: shortcut,
+        voiceHotkey: voiceShortcut,
+        shortcutConflicts,
+        controlNumbers: supportsAxTree(),
+      }
+    },
+    setShortcuts(data) {
+      if (!shortcutManager) return { ok: false, error: '快捷键管理未就绪' }
+      setShortcutRecording(false)
+      const result = shortcutManager.update(data)
+      return {
+        ...result,
+        globalPtt: globalPttController ? globalPttController.capability() : null,
+        hotkey: shortcut,
+        voiceHotkey: voiceShortcut,
+        shortcutConflicts,
+      }
+    },
+    resetShortcuts() {
+      if (!shortcutManager) return { ok: false, error: '快捷键管理未就绪' }
+      setShortcutRecording(false)
+      const result = shortcutManager.reset()
+      return {
+        ...result,
+        globalPtt: globalPttController ? globalPttController.capability() : null,
+        hotkey: shortcut,
+        voiceHotkey: voiceShortcut,
+        shortcutConflicts,
+      }
+    },
+    selection(data) {
+      return data ? armSelection(data) : selection?.close()
+    },
+    dictation(data) {
+      if (!data) return disableDictation()
+      if (data === 'clear') {
+        if (dictationRules) dictationRules = dictionary([])
+        return true
+      }
+      if (!canDictate()) throw Error('请在 macOS 桌面启用本地控件读取，关闭引导、预演和实时语音并停止当前任务')
+      const replace = dictionary(data)
+      if (!dictationRules && !globalShortcut.register(dictationKey, () => {
+        if (dictationRules && canDictate()) void globalPttController.trigger(dictationKey)
+      })) throw Error('Control + Option + V 已被占用')
+      dictationRules = replace
+      return true
+    },
+    setShortcutRecording(data) {
+      return setShortcutRecording(data === true)
+    },
+    async globalPttEvent(data) {
+      if (!globalPttController || !data || typeof data !== 'object') return false
+      if (data.action === 'mic-lost' || data.action === 'mic-error' || data.action === 'cancel') {
+        return await globalPttController.cancel(data.reason || data.action, data.pttId ?? undefined)
+      }
+      return false
+    },
+  }
+}
+
+function realtimeControls() {
+  async function choosePausedAction(data, op) {
+    const live = activeLive()
+    await applyPausedChoice(live, op, data)
+    if (activeLive() !== live) throw Error('实时语音连接已变化')
+    const status = live.status()
+    const next = formatLiveState(status.provider || (live === openaiRealtime ? 'openai' : 'gemini'), status)
+    send('liveState', next)
+    return next
+  }
+
+  return {
+    async liveStart(data) {
+      return await startLive(data)
+    },
+    liveStop() {
+      stopLive('user_stopped')
+      return { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
+    },
+    liveScreenShare(data) {
+      return setLiveScreenShare(data)
+    },
+    liveInterrupt(data) {
+      const live = activeLive()
+      live?.interrupt('user_interrupt', data && typeof data === 'object' ? { playedMs: data.playedMs } : undefined)
+      const st = live?.status()
+      return st
+        ? formatLiveState(st.provider || (live === openaiRealtime ? 'openai' : 'gemini'), st)
+        : { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
+    },
+    liveDismissPaused: choosePausedAction,
+    liveContinue: choosePausedAction,
+    livePlaybackEnded(data) {
+      activeLive()?.notifyPlaybackEnded(data)
+    },
+  }
+}
+
+function lifecycleControls() {
+  return {
+    review(data) {
+      stopSpeaking('review')
+      // Account for the confirmation click while the panel still owns
+      // focus, before resolving the approval and restoring the target.
+      if (data.accept === true && data.id === session.approval?.id &&
+          process.platform === 'win32' && control?.focusState().panel) control.observe()
+      session.review(data.id, data.accept === true, { verifyInput: data.verifyInput === true })
+    },
+    pause() {
+      yieldController?.cancel?.('manual-pause')
+      supersedeSpeech({ pause: true })
+      activeLive()?.interrupt('paused')
+      session.takeOver()
+    },
+    resume() {
+      yieldController?.cancel?.('manual-resume')
+      supersedeSpeech()
+      session.resume()
+    },
+    fault(data) {
+      fault(String(data).slice(0, 180))
+    },
+    reset() {
+      stopLive('reset')
+      stopMic('reset')
+      if (sessionMemoryControl) sessionMemoryControl.clear()
+      else session.forget()
+    },
+    quit() {
+      if (trayController?.status().trayEnabled) win.close()
+      else if (trayController) trayController.quit()
+      else app.quit()
+    },
+    quitApp() {
+      if (trayController) trayController.quit()
+      else app.quit()
+    },
+    minimize() {
+      if (!control) win.minimize()
+    },
+    maximize() {
+      if (!control) win.isMaximized() ? win.unmaximize() : win.maximize()
+    },
+  }
+}
+
+function createControlHandlers() {
+  return Object.assign(Object.create(null),
+    windowControls(), speechControls(), supportControls(), modelsControls(),
+    displayControls(), tasksControls(), workflowsControls(), sharingControls(),
+    privacyControls(), shortcutsControls(), memoryControls(), widgetsControls(),
+    documentsControls(), reasoningControls(), actionsControls(), systemControls(),
+    realtimeControls(), lifecycleControls(),
+  )
+}
+
+function register() {
+  const handlers = createControlHandlers()
   const valid = (e) =>
     !win.isDestroyed() &&
     e.sender === win.webContents &&
@@ -4428,1138 +5733,7 @@ function register() {
         (op === 'voiceTest' && !data?.stop) ||
         (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel' && data.action !== 'mute')
       )) throw Error('应用已暂停，请先唤出窗口')
-      switch (op) {
-        case 'boot':
-          updateLanguage = data
-          // The tray rebuilds its menu at once, so the starters need their language first.
-          quickActionStore?.setLanguage(data)
-          trayController?.setLanguage(data)
-          if (!speechPrefsInitialized) speechLanguage = data === 'zh' ? 'zh' : 'en'
-          return capabilities()
-        case 'expand':
-          if (standby) makeStudio()
-          break
-        case 'macSurface':
-          if (process.platform !== 'darwin' || control || selecting) break
-          if (data === 'bar') {
-            standby = true
-            positionPanel(130)
-          } else makeStudio(data)
-          break
-        case 'macHide':
-          if (process.platform === 'darwin') trayController.hideToTray('mac-hide')
-          break
-        case 'macRequestPermission':
-        case 'macReauthorize':
-          return await requestMacPermission(data?.kind, op === 'macReauthorize', data?.lang)
-        case 'testMic':
-          // The volume meter runs locally. Keep the PCM / speech planner gate closed.
-          if (data === true) stopSpeaking('test-mic')
-          testingMic = data === true && !mic && !audio.inputOwner && !control
-          return testingMic
-        case 'voiceTest':
-          if (!Number.isSafeInteger(data?.id)) return false
-          if (data.stop) return voiceTest.stop(data.id)
-          if (!activeSpeechConfig().ready) return 'missing'
-          return await voiceTest.start(data.id)
-        case 'stopTts':
-          return stopSpeaking('ui-stop')
-        case 'setSpeechPrefs': {
-          let speechChanged = false
-          if (data && typeof data === 'object') {
-            if (typeof data.language === 'string') tts.setLanguage(data.language)
-            if (typeof data.ttsHeadphones === 'boolean') tts.setHeadphones(data.ttsHeadphones)
-            if (typeof data.speechPack === 'string') {
-              const nextPack = normalizeSpeechPackId(data.speechPack, speechPack ?? DEFAULT_SPEECH_PACK)
-              if (nextPack !== speechPack) {
-                speechPack = nextPack
-                speechChanged = true
-              }
-              speechPrefsInitialized = true
-            }
-            if (typeof data.speechLanguage === 'string') {
-              const nextLang = normalizeSpeechLanguage(data.speechLanguage, speechLanguage)
-              if (nextLang !== speechLanguage) {
-                speechLanguage = nextLang
-                speechChanged = true
-              }
-              speechPrefsInitialized = true
-            }
-            if (typeof data.speechHotwords === 'string') {
-              const nextHotwords = normalizeSpeechHotwords(data.speechHotwords)
-              if (nextHotwords !== speechHotwords) {
-                speechHotwords = nextHotwords
-                speechChanged = true
-              }
-            }
-            if (speechChanged) {
-              if (voiceTest.active) voiceTest.stop(undefined, { cancelled: true })
-              if (mic || ptt.isActive()) stopMic('speech-switch')
-              if (!activeSpeechConfig().ready) speech.close()
-              else if (speechWarmupEnabled && (standby || control || practiceReady)) warmSpeech()
-            }
-            if (typeof data.speechWarmup === 'boolean' && process.env.SKYDIVE_SPEECH_WARMUP !== '0') {
-              speechWarmupEnabled = data.speechWarmup
-              if (!speechWarmupEnabled && !mic && !voiceTest.active) speech.close()
-              else if (speechWarmupEnabled && (standby || control || practiceReady)) warmSpeech()
-            }
-            if (typeof data.ttsEnabled === 'boolean') tts.setEnabled(data.ttsEnabled)
-          }
-          return {
-            speechWarmup: speechWarmupEnabled,
-            speechWarmupDisabledByEnv: process.env.SKYDIVE_SPEECH_WARMUP === '0',
-            tts: tts.status(),
-            ...speechStatus(),
-          }
-        }
-        case 'permissions':
-          return await setupPermissions({ systemPreferences, macBundle })
-        case 'doctor':
-          return await runDoctor({ systemPreferences, config, resourcesPath: process.resourcesPath, appRoot: root })
-        case 'diagnosticsRedacted': {
-          const bundle = await collectRedactedDiagnostics({
-            appVersion: app.getVersion(),
-            systemPreferences,
-            config,
-            resourcesPath: process.resourcesPath,
-            appRoot: root,
-            updaterStatus: updater?.status?.() ?? null,
-            shortcuts: { hotkey: shortcut, voiceHotkey: voiceShortcut, conflicts: shortcutConflicts },
-            preferencesSummary: preferences ? preferenceDiagnostics(preferences) : { preserved: true },
-            recentEvents: recentDiagnosticEvents,
-          })
-          return { ...bundle, summary: formatDiagnosticsSummary(bundle) }
-        }
-        case 'exportDiagnostics': {
-          const bundle =
-            data && typeof data === 'object'
-              ? sanitizeReportForExport(data)
-              : sanitizeReportForExport(
-                  await collectRedactedDiagnostics({
-                    appVersion: app.getVersion(),
-                    systemPreferences,
-                    config,
-                    resourcesPath: process.resourcesPath,
-                    appRoot: root,
-                    updaterStatus: updater?.status?.() ?? null,
-                    shortcuts: { hotkey: shortcut, voiceHotkey: voiceShortcut, conflicts: shortcutConflicts },
-                    preferencesSummary: preferences ? preferenceDiagnostics(preferences) : { preserved: true },
-                    recentEvents: recentDiagnosticEvents,
-                  }),
-                )
-          const picked = await dialog.showSaveDialog(win, {
-            title: '导出脱敏诊断报告',
-            defaultPath: 'open-skydive-diagnostics.json',
-            filters: [{ name: 'JSON', extensions: ['json'] }],
-          })
-          if (picked.canceled || !picked.filePath) return { saved: false }
-          writeFileSync(picked.filePath, JSON.stringify(bundle, null, 2) + '\n', { mode: 0o600 })
-          return { saved: true, filePath: picked.filePath }
-        }
-        case 'checkUpdate':
-          return await updater.check({
-            sourceId: typeof data?.sourceId === 'string' ? data.sourceId : undefined,
-            resume: data?.resume !== false,
-          })
-        case 'cancelUpdate':
-          return updater.cancel({ discardPartial: Boolean(data?.discardPartial) })
-        case 'acknowledgeUpgrade':
-          return updater.acknowledgeUpgrade()
-        case 'listUpdateSources':
-          return updater.listSources()
-        case 'setUpdateSource':
-          return updater.setSource(data?.sourceId)
-        case 'importOfflineUpdate':
-          return await pickOfflineUpdate({ updater, language: updateLanguage, show: (options) => dialog.showOpenDialog(win, options) })
-        case 'probeVoiceSources': {
-          const pack = parseSpeechPackId(data?.pack ?? speechPack ?? DEFAULT_SPEECH_PACK) || DEFAULT_SPEECH_PACK
-          return await probeSpeechPackSources(pack)
-        }
-        case 'cancelVoiceInstall': {
-          if (!installingChild || voiceProgress === null) return { cancelled: false }
-          installingChild.stdin.end()
-          return { cancelled: true }
-        }
-        case 'openPractice': {
-          const result = await openPractice(session, configure, data?.trial === true)
-          if (result.ok && (standby || process.platform === 'darwin')) makeStudio()
-          return result
-        }
-        case 'openModelSetup':
-          send('openModelSetup', { source: 'setupJourney' })
-          return { ok: true }
-        case 'setHotkey':
-          setShortcutRecording(false)
-          return shortcutManager.setHotkey(data?.hotkey)
-        case 'setAutoUpdate':
-          return updater.setAutoCheck(Boolean(data))
-        case 'setMcpBridge':
-          if (data !== true) cancelExternalMcpTask()
-          return await bridge.setDiscovery(data === true)
-        case 'applyUpdate': {
-          const outcome = await applyUpdate()
-          if (outcome?.action === 'deferred') throw Error('请先结束当前任务或录音，再重试更新')
-          return updater.status()
-        }
-        case 'revealMacApp':
-          // Reveal the running bundle, never a path supplied by the renderer.
-          if (macBundle) shell.showItemInFolder(macBundle)
-          break
-        case 'openSettings':
-          if (process.platform === 'win32' && data === 'microphone')
-            await shell.openExternal('ms-settings:privacy-microphone')
-          if (process.platform === 'darwin' && Object.hasOwn(MAC_SETTINGS_URLS, data))
-            await shell.openExternal(MAC_SETTINGS_URLS[data])
-          if (
-            process.platform === 'darwin' &&
-            typeof data === 'string' &&
-            Object.values(MAC_SETTINGS_URLS).includes(data)
-          ) {
-            await shell.openExternal(data)
-          }
-          break
-        case 'openApiKeys':
-          if (data === 'openai') await shell.openExternal('https://platform.openai.com/api-keys')
-          if (data === 'deepseek') await shell.openExternal('https://platform.deepseek.com/api_keys')
-          if (data === 'gemini') await shell.openExternal('https://aistudio.google.com/apikey')
-          if (data === 'anthropic') await shell.openExternal('https://console.anthropic.com/settings/keys')
-          if (data === 'openrouter') await shell.openExternal('https://openrouter.ai/keys')
-          if (data === 'nvidia') await shell.openExternal('https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b')
-          break
-        case 'cancelLocalGuide':
-          localGuide?.abort()
-          return
-        case 'localGuide': {
-          if (localGuide || control || selecting || session.task || sharedLive) throw Error('请先结束当前任务')
-          const { signal } = localGuide = new AbortController()
-          try {
-            return await guideLocalModel(data, signal, {
-              sample: () => sampleToolbar(electron.nativeImage),
-              async choose({ ram, disk, vram, unified }, choices, status) {
-                const info = [
-                  'RAM ' + ram.toFixed(1) + ' GiB · ' + (unified ? 'Unified' : vram ? 'VRAM ' + vram.toFixed(1) + ' GiB' : 'VRAM ?') +
-                    ' · Disk ~' + disk.toFixed(1) + ' GB',
-                  'Qwen3-VL 2B / 4B / 8B · ~1.9 / 3.3 / 6.2 GB',
-                  ...(!choices.length ? fittingTiers({ ram, disk }).map(c => c.tag + ' · ' + c.use) : []),
-                  ...choices.map(c => c.model + ' · ' + c.use + ' · ' + (c.gpu ? 'GPU' : 'CPU') + ' · ~' + c.gb + ' GB'),
-                  status === 'unavailable' ? 'Start the local service manually · 请手动启动本机服务' :
-                    choices.length ? 'Test a synthetic toolbar only · 仅测试合成工具栏，下载将联网' :
-                      'Free memory or disk, or load a small local model · 请释放内存或磁盘，或手动加载小模型',
-                ]
-                const { response } = await dialog.showMessageBox(win, {
-                  message: data + ' · Available resources / 可用资源', detail: info.join('\n'),
-                  buttons: ['Cancel', ...choices.map(c => (c.download ? 'Download + test ' : 'Test ') + c.model)],
-                  defaultId: 0, cancelId: 0, signal,
-                })
-                if (control || selecting || session.task || sharedLive) return -1
-                return response - 1
-              },
-            })
-          } finally {
-            localGuide = null
-          }
-        }
-        case 'discoverLocalModels':
-          if (control || selecting) throw Error('请先退出桌面控制')
-          if (!discovering) {
-            discovering = discoverLocalModels().finally(() => {
-              discovering = null
-            })
-          }
-          return await discovering
-        case 'reloadLanguage':
-          if (control || selecting) return
-          dispose()
-          session.config = { ...defaults }
-          // The renderer cannot navigate. Reload only the existing packaged window.
-          win.webContents.reload()
-          break
-        case 'codexPrepare': {
-          if (control || selecting) throw Error('请先退出桌面控制')
-          if (!codexBootstrap) return { ok: false, code: 'unsupportedPlatform' }
-          const res = await codexBootstrap.prepare({
-            useMirrors: data === 'mirrors',
-            onProgress: (progress) => send('codexProgress', progress),
-          })
-          return res.ok
-            ? { ok: true, version: res.version, source: res.source, tag: res.tag }
-            : { ok: false, code: res.code || 'downloadFailed', offerMirrors: res.offerMirrors === true }
-        }
-        case 'codexImportArchive': {
-          if (control || selecting) throw Error('请先退出桌面控制')
-          if (!codexBootstrap) return { ok: false, code: 'unsupportedPlatform' }
-          const asset = codexBootstrap.assetInfo()
-          const extensions = asset?.archiveType === 'zip' ? ['zip'] : ['gz', 'tgz']
-          const picked = await dialog.showOpenDialog(win, {
-            properties: ['openFile'],
-            filters: [{ name: 'Codex Archive', extensions }],
-          })
-          if (picked.canceled || !picked.filePaths?.[0]) return { ok: false, code: 'cancelled' }
-          const res = await codexBootstrap.importArchive(picked.filePaths[0], {
-            onProgress: (progress) => send('codexProgress', progress),
-          })
-          return res.ok
-            ? { ok: true, version: res.version, source: res.source, tag: res.tag }
-            : { ok: false, code: res.code || 'checksumMismatch' }
-        }
-        case 'codexCancelPrepare':
-          return codexBootstrap ? codexBootstrap.cancel() : false
-        case 'codexStatus':
-          return await readCodexStatus()
-        case 'codexLogin':
-          if (control || selecting) throw Error('请先退出桌面控制')
-          return await startCodexLogin({
-            onAuthUrl: (url) => shell.openExternal(url),
-          })
-        case 'codexCancelLogin':
-          return cancelCodexLogin()
-        case 'testQwenConnection':
-        case 'testConnection':
-          if (control || selecting) throw Error('请先退出桌面控制')
-          if (probing) return 'busy'
-          probing = true
-          try {
-            if (op === 'testQwenConnection') {
-              if (!data && !config.qwenLive) return base.qwenError || 'key'
-              return await probeQwenConnection(data, config.qwenLive)
-            }
-            verifiedLocal = null
-            const code = await probeConnection(data)
-            if (code === 'vision' && (data.provider === 'ollama' || data.provider === 'lmstudio')) {
-              verifiedLocal = localProbeId(data)
-            }
-            return code
-          } finally {
-            probing = false
-          }
-        case 'saveQwenConnection':
-        case 'unlockQwenConnection':
-        case 'clearQwenConnection':
-          if (control || selecting || activeLive()) throw Error('请先退出桌面控制并断开实时会话')
-          if (op === 'saveQwenConnection') qwenSetup.save(data)
-          else if (op === 'unlockQwenConnection') qwenSetup.unlock()
-          else qwenSetup.clear()
-          syncDeciders(setup.config)
-          return capabilities()
-        case 'saveConnection':
-        case 'unlockConnection':
-        case 'clearConnection':
-          if (control || selecting) throw Error('请先退出桌面控制')
-          if (op === 'saveConnection' && (data.provider === 'ollama' || data.provider === 'lmstudio') &&
-              verifiedLocal !== localProbeId(data)) throw Error('Test this local model with an image before saving.')
-          verifiedLocal = null
-          closeCodexRuntime()
-          if (op === 'saveConnection') setup.save(data)
-          else if (op === 'unlockConnection') setup.unlock()
-          else setup.clear()
-          syncDeciders(setup.config)
-          await configure({ ...defaults }, false)
-          return capabilities()
-        case 'importVoice':
-        case 'installVoice': {
-          if (installing) return await installing
-          // A reloaded window may rejoin a download, but must never start one.
-          const mode = typeof data === 'string' ? data : data?.mode
-          if (mode === 'watch') return speechStatus()
-          const pack = parseSpeechPackId(data?.pack ?? speechPack ?? DEFAULT_SPEECH_PACK)
-          if (!pack) throw Error('不支持的语音包')
-          if (resolveVoicePack(pack, speechResolveOpts())) return speechStatus()
-          if (selecting || config.voicePath) throw Error('请检查语音包路径')
-          const source = op === 'importVoice' ? 'offline' : mode === 'mirrors' ? 'mirrors' : 'direct'
-          voiceProgress = source === 'offline' ? null : ''
-          installing = installSpeechPack(source, pack, {
-            sourceId: typeof data?.sourceId === 'string' ? data.sourceId : undefined,
-            resume: data?.resume !== false,
-          }).finally(() => {
-            installing = null
-            voiceProgress = ''
-          })
-          return await installing
-        }
-        case 'displays':
-          return listDisplays(screen)
-        case 'selectRegion':
-          return await chooseRegion(data)
-        case 'layout':
-          if ((control || standby) && Number.isFinite(data)) {
-            const area = (control?.display ?? screen.getPrimaryDisplay()).workArea
-            const bounds = win.getBounds()
-            const height = Math.min(area.height, Math.max(82, Math.ceil(data)))
-            if (height !== bounds.height) {
-              applyPanelBounds(win, {
-                ...bounds,
-                height,
-                y: Math.min(bounds.y, area.y + area.height - height),
-              })
-              refreshPanelOrder()
-            }
-          }
-          break
-        case 'anchors':
-          geometry = data
-          practiceReady = true
-          warmSpeech(session.config.speed)
-          break
-        case 'configure':
-          await configure(data)
-          break
-        case 'localAxSnapshot':
-          return await localAx.snapshot(data && typeof data === 'object' ? data : {})
-        case 'localAxHitTest':
-          return await localAx.hitTest(data && typeof data === 'object' ? data : {})
-        case 'localAxState':
-          return localAx.getCached()
-        case 'localAxClear':
-          localAx.clear()
-          return true
-        case 'liveSubmit':
-        case 'submit':
-          if (typeof data === 'string' && /^\s*\/tutorial\b/i.test(data)) {
-            const input = data.trim().slice('/tutorial'.length).trim()
-            if (!input) {
-              await dialog.showMessageBox(win, { message: tutorialHelp })
-              return
-            }
-            if (!control || sharedLive || selecting || op === 'liveSubmit') throw Error('请在单次桌面模式中使用教程')
-            const tutorial = parseTutorial(input)
-            if (session.task || !session.config.guide) throw Error('请先结束任务并开启只标注模式')
-            supersedeSpeech()
-            return session.startTutorial(tutorial.title, tutorialReader(tutorial))
-          }
-          if (typeof data === 'string' && /^\s*\/target\b/i.test(data)) {
-            const args = data.trim().match(/^\/target\s+([^|\r\n]{1,80})\|([^|\r\n]{1,160})$/i)
-            if (!args || op !== 'submit' || !control || sharedLive || selecting || mic || ptt.isActive())
-              throw Error('/target Save | right panel')
-            supersedeSpeech()
-            return session.submitTarget(args[1].trim(), args[2].trim())
-          }
-          if (typeof data === 'string' && (/^\s*\/app\b/i.test(data) || layoutCommand(data))) return await arrangeWindow(data)
-          if (typeof data === 'string' && /^\s*\/undo\b/i.test(data)) {
-            if (data.trim().toLowerCase() !== '/undo' || op !== 'submit') throw Error('请输入 /undo')
-            return await undoLast()
-          }
-          if (typeof data === 'string' && /^\s*\/mcp\b/i.test(data)) {
-            if (op !== 'submit' || session.task || sharedLive) throw Error('请先结束当前任务或实时会话')
-            return await manageMcp(data.trim().slice(4).trim().toLowerCase())
-          }
-          if (typeof data === 'string' && /^\s*\/prefs\b/i.test(data)) return await managePreferences(data)
-          if (typeof data === 'string' && /^\s*\/notes-search\b/i.test(data)) {
-            if (op !== 'submit') throw Error('请在单次模式使用')
-            return await backgroundNotes(data.trim().slice('/notes-search'.length).trim())
-          }
-          if (typeof data === 'string' && /^\s*\/(?:watch|提醒)/i.test(data)) {
-            const { region, ocrLang } = session.config
-            const owner = control
-            if (!owner || !region || sharedLive || selecting) throw Error('请先关闭实时会话并框选状态栏')
-            supersedeSpeech()
-            return session.observeRegion(async (signal) => {
-              function check() {
-                signal.throwIfAborted()
-                if (owner !== control || region !== session.config.region || trayController?.captureBlocked())
-                  throw Error('共享范围已更改')
-              }
-              const result = await watchRegion(data, signal, {
-                capture: (s) => { check(); return image(s) },
-                scan: (frame, s) => ocr.scan(frame, s, ocrLang),
-              })
-              check()
-              const body = { success: '选区出现成功文字', failure: '选区出现失败文字', timeout: '选区提醒已超时' }[result]
-              if (electron.Notification.isSupported()) new electron.Notification({ title: 'Open Skydive', body }).show()
-              return body
-            })
-          }
-          if (typeof data === 'string' && /^\s*\/budget\b/i.test(data)) {
-            if (op !== 'submit' || sharedLive || session.config.mode !== 'vision' || mic || ptt.isActive())
-              throw Error('请在单次或双脑视觉模式下用文字设置任务预算')
-            const options = parseBudget(data)
-            supersedeSpeech()
-            return session.budgetCommand(options)
-          }
-          if (op === 'liveSubmit' || session.config.mode === 'qwen-live') {
-            const live = sharedLive
-            if (!live?.ready || !live.protocol) throw Error('请先在设置中连接千问实时会话')
-            if (typeof data !== 'string' || !data.trim() || data.length > 2500) throw Error('请输入 1 到 2500 个字符')
-            if (/^(停止|取消|stop|cancel)$/i.test(data.trim())) return live.interrupt('user_interrupt')
-            return await live.protocol.submit(data.trim())
-          }
-          if (typeof data === 'string') {
-            supersedeSpeech({ pause: session.isFollowUp(data) })
-            activeLive()?.interrupt('superseded')
-            await routeFinalUtterance(data, { voice: false })
-          }
-          break
-        case 'workflowList':
-          return workflowStore ? workflowStore.list() : []
-        case 'demoStart':
-          checkDesktopStart()
-          if (trayController?.captureBlocked() || !control?.capabilities.pointerButtons || !control.capabilities.focusTracking ||
-              !session.config.localAx || session.task || sharedLive || selecting || mic || ptt.isActive() || demonstration)
-            throw Error('请停止任务并开启桌面本地控件读取')
-          demonstration = demonstrate(localAx, status => send('demonstration', status))
-          control.events.demonstrate = demonstration.sample
-          send('demonstration', { count: 0 })
-          break
-        case 'demoFinish':
-          if (!demonstration) throw Error('录制已结束')
-          try {
-            return demonstration.finish()
-          } finally {
-            endDemo()
-          }
-        case 'workflowLastDraft':
-          return session.lastCompletedTask ? extractWorkflowDraft(session.lastCompletedTask) : null
-        case 'workflowSave': {
-          if (!workflowStore) throw Error('工作流存储未初始化')
-          const saved = workflowStore.save(data)
-          send('workflowsChanged', workflowStore.list())
-          return saved
-        }
-        case 'workflowDelete': {
-          if (!workflowStore) throw Error('工作流存储未初始化')
-          const removed = workflowStore.remove(data)
-          send('workflowsChanged', removed.workflows)
-          return removed
-        }
-        case 'workflowExport':
-          if (!workflowStore) throw Error('工作流存储未初始化')
-          return workflowStore.exportJson(Array.isArray(data) ? data : data ? [data] : null)
-        case 'workflowImport': {
-          if (!workflowStore) throw Error('工作流存储未初始化')
-          const { json, expected } = requireReviewedImport(data)
-          const imported = workflowStore.importJson(json, { expected })
-          send('workflowsChanged', imported.workflows)
-          return imported
-        }
-        case 'workflowRun': {
-          if (!workflowRunner) throw Error('工作流运行器未初始化')
-          supersedeSpeech()
-          activeLive()?.interrupt('superseded')
-          const res = data?.fromPending
-            ? workflowRunner.submitPendingParams({
-                id: data.id,
-                params: data.params,
-                voice: data.voice === true,
-              })
-            : workflowRunner.trigger(data?.id, {
-                providedParams: data?.params || {},
-                voice: data?.voice === true,
-                source: data?.source || 'ui',
-              })
-          return {
-            status: res.status,
-            workflow: res.workflow,
-            ...(res.missing ? { missing: res.missing } : {}),
-            voice: res.voice === true,
-          }
-        }
-        case 'workflowDisambiguate':
-          if (!data?.candidateId) throw Error('请选择要操作的目标控件')
-          session.resolveWorkflowDisambiguation(data.candidateId)
-          return { ok: true }
-        case 'workflowCancelPending':
-          workflowRunner?.cancelPendingParams()
-          return { ok: true }
-        case 'controlNumbers':
-          grid.clear()
-          return session.changeControlNumbers(data?.action)
-        case 'openVerifiedSource':
-          if (
-            typeof data === 'string' &&
-            isSafeVerifiedSourceUrl(data, {
-              allowLoopbackHttp: Boolean(session.config.backgroundBrowserAllowLoopback),
-            }) &&
-            session.state.backgroundResult?.sources?.some((s) => s.url === data)
-          ) {
-            await shell.openExternal(data)
-          }
-          break
-        case 'windowShare': {
-          if (data.action === 'close') return endWindowShare()
-          if (data.action === 'list') {
-            endWindowShare()
-            const settings = session.config
-            const connection = config
-            const slot = settings.modelSlot
-            const handoff = data.handoff === true
-            if (!handoff && (settings.mode !== 'vision' || !['primary', 'alternate', 'chat'].includes(slot) || settings.localOcr))
-              throw Error('Select a Single vision connection (Responses or Chat) with OCR off')
-            const provider = handoff ? null : selectModel(config, slot)
-            if (settings.brain === 'dual' || settings.desktop || process.platform === 'linux')
-              throw Error('Use Single on the practice canvas on macOS or Windows')
-            windowViewer = windowShare({
-              sources: options => electron.desktopCapturer.getSources(options),
-              ownId: win.getMediaSourceId(), bitmap: electron.nativeImage,
-              plan: handoff ? null : nativePlanner(slot, provider),
-              model: handoff ? 'Codex' : provider.model,
-              handoff: handoff && {
-                async choose() {
-                  const { canceled, filePaths } = await dialog.showOpenDialog(win, {
-                    title: 'Codex · 选择可信项目', properties: ['openDirectory'],
-                  })
-                  return canceled ? null : realpathSync(filePaths[0])
-                },
-                async send(project, prompt, frame, signal) {
-                  if (realpathSync(project) !== project) throw Error('项目路径已变化')
-                  return handoffToCodex(project, prompt, frame, signal)
-                },
-              },
-              allowed: () => {
-                checkDesktopStart()
-                return !control && !sharedLive && !selecting && !session.task && !mic && !ptt.isActive() &&
-                  !trayController?.captureBlocked() && settings === session.config && connection === config
-              },
-              privacy: {
-                gate: privacyGate,
-                platform: process.platform,
-                sessionType: axSessionType(),
-              },
-            })
-          }
-          if (!windowViewer) throw Error('Window sharing ended')
-          return await windowViewer.request(data)
-        }
-        case 'yieldCancel':
-          yieldController.cancel('user-cancelled', { yieldId: data?.yieldId })
-          return { ok: true, state: publicYieldState(yieldController.getState()) }
-        case 'yieldState':
-          return publicYieldState(yieldController.getState())
-        case 'appPolicyState':
-          return { snapshot: appPolicyStore ? appPolicyStore.snapshot() : { revision: 0, rules: [], corrupted: false, canUndo: false } }
-        case 'appPolicyApps':
-          return discoverLocalApps({ platform: process.platform })
-        case 'appPolicySet':
-          if (!appPolicyStore) throw Error('应用隐私策略未初始化')
-          return appPolicyStore.setRule(data)
-        case 'appPolicyRemove':
-          if (!appPolicyStore) throw Error('应用隐私策略未初始化')
-          return appPolicyStore.removeRule(typeof data === 'string' ? data : data?.key)
-        case 'appPolicyUndo':
-          if (!appPolicyStore) throw Error('应用隐私策略未初始化')
-          return appPolicyStore.undo()
-        case 'appPolicyRecover':
-          if (!appPolicyStore) throw Error('应用隐私策略未初始化')
-          return appPolicyStore.recover()
-        case 'privacyStatus':
-          return privacyStatusSnapshot()
-        case 'macBackground': {
-          const actionName = data?.action
-          if (actionName === 'capabilities') return macBg.capabilities()
-          if (actionName === 'diagnose') return macBg.diagnose(data?.request)
-          if (actionName === 'stopWorkflow' || actionName === 'workflow') return await macWorkflow.handle(data)
-          if (macWorkflow.active) throw Error('后台工作流正在运行')
-          if (actionName === 'perform') {
-            const owner = await confirmNativeOperation(data)
-            const signal = owner.abortController.signal
-            return await macBg.perform(data?.request, { signal })
-          }
-          if (actionName === 'notesSearch') {
-            const owner = await confirmNativeOperation(data)
-            const signal = owner.abortController.signal
-            return await searchNotesBackground(String(data?.query || ''), {
-              scope: () => {
-                if (owner !== control || owner.closed) throw Error('桌面授权已变化')
-                owner.assertDisplay()
-                return { area: owner.area, front: owner.focusToken() }
-              },
-              signal,
-              policy: {
-                rules: appPolicyStore?.snapshot?.() ?? { revision: 0, rules: [] },
-                getRevision: () => appPolicyStore?.snapshot?.()?.revision ?? 0,
-                matchAppPolicy,
-              },
-            })
-          }
-          throw Error('不支持的后台原生操作')
-        }
-        case 'isolatedWorkflow': {
-          if (data?.action === 'stop') {
-            isolatedWorkflow.stop('user-stopped')
-            return { ok: true }
-          }
-          if (data?.action === 'capabilities') {
-            return isolatedWorkflow.capabilities()
-          }
-          if (data?.action === 'start') {
-            supersedeSpeech()
-            activeLive()?.interrupt('superseded')
-            return await session.runIsolatedWorkflow({
-              workflow: data.workflow,
-              backend: 'isolated-browser',
-              actionLimit: data.actionLimit === undefined ? 3 : data.actionLimit,
-              stepCap: data.stepCap,
-            })
-          }
-          throw Error('Unsupported isolatedWorkflow action')
-        }
-        case 'quickActionList':
-          return quickActionStore ? quickActionStore.list() : []
-        case 'quickActionSave': {
-          if (!quickActionStore) throw Error('快捷动作存储未初始化')
-          const saved = quickActionStore.save(data)
-          trayController?.refreshMenu()
-          send('quickActionsChanged', quickActionStore.list())
-          return saved
-        }
-        case 'quickActionDelete': {
-          if (!quickActionStore) throw Error('快捷动作存储未初始化')
-          const id = typeof data === 'string' ? data : data?.id
-          const res = quickActionStore.remove(id)
-          trayController?.refreshMenu()
-          send('quickActionsChanged', res.actions)
-          return res
-        }
-        case 'quickActionTogglePin': {
-          if (!quickActionStore) throw Error('快捷动作存储未初始化')
-          const updated = quickActionStore.togglePin(data?.id, data?.pinned)
-          trayController?.refreshMenu()
-          send('quickActionsChanged', quickActionStore.list())
-          return updated
-        }
-        case 'quickActionRun':
-          if (!quickActionRunner) throw Error('快捷动作运行器未初始化')
-          supersedeSpeech()
-          activeLive()?.interrupt('superseded')
-          return quickActionRunner.trigger(data?.id, {
-            providedValues: data?.values || {},
-            clipboardText: data?.clipboardText || '',
-            voice: data?.voice === true,
-            source: data?.source || 'ui',
-          })
-        case 'quickActionSubmitForm':
-          if (!quickActionRunner) throw Error('快捷动作运行器未初始化')
-          return quickActionRunner.submitPendingForm(data)
-        case 'quickActionCancelPending':
-          return quickActionRunner ? quickActionRunner.cancelPending(data?.reason || 'ui-cancel') : { cancelled: false }
-        case 'quickActionReadClipboard':
-          if (!quickActionRunner) throw Error('快捷动作运行器未初始化')
-          return await quickActionRunner.readClipboardForPreview()
-        case 'quickActionResumePermission':
-          if (!quickActionRunner) throw Error('快捷动作运行器未初始化')
-          return quickActionRunner.resumeAfterPermissionRestore(data?.token)
-        case 'sessionMemory': {
-          if (!sessionMemoryControl) throw Error('SESSION_MEMORY_STORAGE_UNAVAILABLE')
-          if (data?.action === 'status') return sessionMemoryControl.status()
-          if (data?.action === 'setEnabled' && typeof data.enabled === 'boolean')
-            return sessionMemoryControl.setEnabled(data.enabled)
-          if (data?.action === 'clear') {
-            stopLive('reset')
-            stopMic('reset')
-            return sessionMemoryControl.clear()
-          }
-          if (data?.action === 'restore') return sessionMemoryControl.restore()
-          throw Error('SESSION_MEMORY_INVALID_PREFERENCE')
-        }
-        case 'taskMemory': {
-          if (!taskMemory) throw Error('TASK_MEMORY_UNAVAILABLE')
-          if (data?.action === 'status') return taskMemory.status()
-          if (data?.action === 'setEnabled') return taskMemory.setEnabled(data.enabled)
-          if (data?.action === 'add') return taskMemory.add(data.draft)
-          if (data?.action === 'edit') return taskMemory.edit(data.draft)
-          if (data?.action === 'remove') return taskMemory.remove(data.id)
-          if (data?.action === 'clearAll') return taskMemory.clearAll()
-          if (data?.action === 'attach') return taskMemory.attach(data)
-          if (data?.action === 'detach') return taskMemory.detach()
-          throw Error('TASK_MEMORY_INVALID')
-        }
-        case 'preferences': {
-          if (!preferences) throw Error('偏好存储未初始化')
-          if (data?.action === 'snapshot') {
-            const recovery = preferences.recoveryState()
-            if (recovery) return recovery
-          }
-          const active = activeApplication()
-          const { action: prefAction, scope, app: targetApp, index, note, enabled, proposal, confirmed } = data || {}
-          if (prefAction === 'snapshot') return preferencesPanelState(active)
-          if (prefAction === 'add') preferences.add({ scope, app: targetApp || active?.app, note })
-          else if (prefAction === 'edit') preferences.update({ scope, app: targetApp || active?.app, index, note, expectedNotes: data.expectedNotes })
-          else if (prefAction === 'remove') preferences.remove({ scope, app: targetApp || active?.app, index })
-          else if (prefAction === 'clear') preferences.clear({ scope, app: targetApp || active?.app })
-          else if (prefAction === 'undo') preferences.undo()
-          else if (prefAction === 'skipOnce') preferences.setSkipOnce(enabled === true)
-          else if (prefAction === 'confirmProposal') {
-            preferences.applyProposal(proposal, {
-              confirmed: confirmed === true,
-              activeApp: active,
-              editedNote: note,
-              editedScope: scope,
-            })
-          } else if (prefAction === 'recover') preferences.recover()
-          else throw Error('未知的偏好操作')
-          const snap = preferencesPanelState(active)
-          send('preferencesState', snap)
-          return snap
-        }
-        case 'capsuleMode':
-          if (!capsuleShell) return null
-          if (data === 'capsule') return capsuleShell.narrowToCapsule().state
-          if (data === 'panel') return capsuleShell.expandToPanel().state
-          if (data === 'tray') return capsuleShell.hideToTray('renderer-capsule-tray')
-          return capsuleShell.toggleCapsuleMode().state
-        case 'capsuleLayout':
-          if (!capsuleShell) return null
-          return capsuleShell.resizeForContent({
-            contentHeight: Number(data?.height) || 0,
-            popoverOpen: Boolean(data?.popoverOpen),
-            popoverHeight: Number(data?.popoverHeight) || 0,
-            width: Number(data?.width) || null,
-          })
-        case 'capsulePrefs':
-          if (!capsuleLayout) return null
-          return capsuleLayout.setPreferences(data)
-        case 'capsuleStatus':
-          return capsuleShell ? capsuleShell.getState() : null
-        case 'companionConfig':
-          return saveCompanionConfig(data)
-        case 'companionState':
-          return { config: companionConfig, placement: computeCurrentCompanionPlacement() }
-        case 'companionTogglePanel':
-          return capsuleShell ? capsuleShell.wake() : trayController?.reveal?.() ?? false
-        case 'companionClickThrough':
-          return saveCompanionConfig({ clickThrough: Boolean(data?.passThrough) })
-        case 'oneShotGuide': {
-          if (!oneShotGuide) throw Error('一次性引导未初始化')
-          const { action: gAction, goal, question, instruction, id, reason, entry, mode, language } = data || {}
-          const uiLang = language || updateLanguage
-          if (gAction === 'teachNext') return await oneShotGuide.teachNext({ goal, entry, language: uiLang })
-          if (gAction === 'resume') return await oneShotGuide.resume({ entry })
-          if (gAction === 'suggestWindow') return await oneShotGuide.askWindowSuggestions({ question, entry, language: uiLang })
-          if (gAction === 'fromSelection') return await oneShotGuide.startFromSelection({ instruction, entry, mode, language: uiLang })
-          if (gAction === 'chooseSuggestion') return await oneShotGuide.chooseSuggestion(id, { language: uiLang })
-          if (gAction === 'stop') return oneShotGuide.stop(reason || 'user_cancelled')
-          return oneShotGuide.getState()
-        }
-        case 'micState': {
-          const ev = data?.event
-          const run = Number.isInteger(data?.run) ? data.run : voiceRun
-          if (ev === 'opened') {
-            voiceReadiness.markMicOpened(run, {
-              deviceId: data?.deviceId,
-              label: data?.label,
-              muted: Boolean(data?.muted),
-              trackCount: Number.isInteger(data?.trackCount) ? data.trackCount : 1,
-            })
-          } else if (ev === 'muted') {
-            voiceReadiness.markTrackMuted(run, true)
-          } else if (ev === 'unmuted') {
-            voiceReadiness.markTrackMuted(run, false)
-          } else if (ev === 'reconnecting') {
-            voiceReadiness.markReconnecting(run, data?.reason || 'device-lost')
-            stableFinal.reset('device-lost')
-          } else if (ev === 'reconnected') {
-            voiceReadiness.markReconnected(run, {
-              deviceId: data?.deviceId,
-              label: data?.label,
-              muted: Boolean(data?.muted),
-              trackCount: Number.isInteger(data?.trackCount) ? data.trackCount : 1,
-            })
-          } else if (ev === 'disconnected' || ev === 'error') {
-            voiceReadiness.markDeviceDisconnected(run, data?.reason || data?.errorMessage || ev)
-            stableFinal.reset('device-lost')
-          }
-          return voiceReadiness.snapshot()
-        }
-        case 'documentTools': {
-          if (data?.action === 'close') {
-            documentTools?.cancelActive?.()
-            return { closed: true }
-          }
-          return await ensureDocumentTools().handleRequest(data)
-        }
-        case 'nativeOpsCapabilities':
-          return nativeOperationCapabilities()
-        case 'nativeOps': {
-          const owner = await confirmNativeOperation(data)
-          const deps = {
-            platform: process.platform,
-            control: owner,
-            matchAppPolicy,
-            getPolicy: () => appPolicyStore?.snapshot?.() ?? { revision: 0, rules: [] },
-            getPolicyRevision: () => appPolicyStore?.snapshot?.()?.revision ?? 0,
-            assertUnlocked: () => owner.assertUnlocked(),
-            signal: owner.abortController.signal,
-            allowedRoots: data?.files,
-          }
-          const expectedPolicyRevision = deps.getPolicyRevision()
-          const nativeAction = data?.action
-          if (nativeAction === 'fileDrop') {
-            return await performFileDrop(
-              {
-                ...data,
-                area: control.area,
-                panels: win && !win.isDestroyed() ? [win.getBounds()] : [],
-                protectedRects: session.task?.axContext?.protectedRects ?? [],
-                expectedPolicyRevision,
-              },
-              deps,
-            )
-          }
-          if (nativeAction === 'selectMenu') {
-            return await selectMenuItem({ ...data, expectedPolicyRevision }, deps)
-          }
-          if (nativeAction === 'navigatePopup') {
-            return await navigatePopupMenu({ ...data, expectedPolicyRevision }, deps)
-          }
-          if (nativeAction === 'openFileDialog') {
-            return await openFileViaDialog({ ...data, expectedPolicyRevision }, deps)
-          }
-          if (nativeAction === 'saveFileDialog') {
-            return await saveFileViaDialog(
-              { ...data, overwrite: data?.overwrite === 'confirmed' ? 'confirmed' : false, expectedPolicyRevision },
-              deps,
-            )
-          }
-          if (nativeAction === 'commitEdit') {
-            return await commitAndVerifyEdit({ ...data, expectedPolicyRevision }, deps)
-          }
-          if (nativeAction === 'verifyClose') {
-            return await verifyAfterWindowClose({ ...data, expectedPolicyRevision }, deps)
-          }
-          throw Error('不支持的原生文件操作')
-        }
-        case 'calendar': {
-          if (data?.action === 'close' || data?.action === 'cancel') {
-            endCalendarSession(data?.reason || 'closed')
-            return { status: 'cancelled' }
-          }
-          if (!calendarSession || data?.action === 'extract' || data?.action === 'preview') {
-            endCalendarSession('replaced')
-            const settings = session.config
-            const connection = config
-            calendarSession = createCalendarSession({
-              saveFile: createIcsSaveHandler({ dialog, win }),
-              allowed: () =>
-                !selecting &&
-                !trayController?.captureBlocked() &&
-                settings === session.config &&
-                connection === config,
-            })
-          }
-          return await calendarSession.request(data)
-        }
-        case 'setModelEffort': {
-          requestedEffort = typeof data?.requested === 'string' ? data.requested : 'auto'
-          session.config = { ...session.config, effort: requestedEffort }
-          const payload = { ...currentEffortResolution(), localDual: localDualScheduler?.snapshot?.() ?? null }
-          send('modelEffortChanged', payload)
-          return payload
-        }
-        case 'getModelEffortState':
-          return { ...currentEffortResolution(), localDual: localDualScheduler?.snapshot?.() ?? null }
-        case 'resetLocalDualHealth': {
-          localDualScheduler?.resetHealth?.()
-          const payload = { ...currentEffortResolution(), localDual: localDualScheduler?.snapshot?.() ?? null }
-          send('modelEffortChanged', payload)
-          return { ok: true, localDual: payload.localDual }
-        }
-        case 'trialRunScroll': {
-          if (!control || control.closed || !session.config.desktop || session.config.dryRun || session.config.guide) {
-            throw Error('请先开启真实桌面控制后再实际执行')
-          }
-          supersedeSpeech()
-          activeLive()?.interrupt('superseded')
-          const activeControl = control
-          const capture = async (signal) => {
-            if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('screen') !== 'granted') return null
-            const { frame } = await captureMaskedWithMeta(signal, false)
-            return digest(frame)
-          }
-          return await runTrialScroll(session, activeControl, data, capture, async dy => {
-            const { response } = await dialog.showMessageBox(win, {
-              signal: activeControl.abortController.signal,
-              buttons: ['Cancel', dy < 0 ? 'Scroll up' : 'Scroll down'],
-              defaultId: 0,
-              cancelId: 0,
-              message: 'Scroll at the center of the shared area?',
-              detail: 'Wayland cannot identify the window there. Check which app is under that point before each scroll, including a reverse scroll.',
-            })
-            return response === 1 && activeControl === control
-          })
-        }
-        case 'erase':
-          grid.clear()
-          controlNumbers.invalidate('cleared')
-          mark({ name: 'clear' })
-          break
-        case 'stop':
-          endWindowShare()
-          yieldController?.noteHardStop?.('user-stopped')
-          followUpRouter?.cancel?.('user-stopped', { pauseIfActive: false })
-          oneShotGuide?.stop?.('user-stopped')
-          quickActionRunner?.cancelPending?.('user-stopped')
-          endCalendarSession('user-stopped')
-          documentTools?.cancelActive?.()
-          isolatedWorkflow.stop('user-stopped')
-          pendingPortal?.abort()
-          controlNumbers.invalidate('stopped')
-          stopLive('stop')
-          stopMic('stop')
-          session.stop()
-          mark({ name: 'clear' })
-          break
-        case 'escape':
-          pendingPortal?.abort()
-          // Desktop Escape is handled independently by the hardware poll when available.
-          if (!control || !control.capabilities?.keyState) escapeSession()
-          break
-        case 'exit':
-          exitControl()
-          break
-        case 'mic':
-          if (data && typeof data === 'object') {
-            if (data.action === 'mute') {
-              stopMic('ipc-stop', { mute: true })
-              break
-            }
-            if (data.action === 'commit') return await commitPttMic(data.pttId)
-            if (data.action === 'cancel') {
-              if (!ptt.isActive() || ptt.currentId() !== data.pttId) return { cancelled: false }
-              stopMic(data.reason || 'ptt-cancel')
-              return { cancelled: true }
-            }
-            if (data.ptt === true) {
-              return await startMic({ ptt: true, pttId: data.pttId })
-            }
-          }
-          if (data === true || data === 'studio') return await startMic(data === 'studio')
-          stopMic('ipc-stop')
-          break
-        case 'setTrayPreferences':
-          return trayController ? trayController.setPreferences(data) : null
-        case 'hideToTray':
-          return trayController ? trayController.hideToTray('renderer-hide') : false
-        case 'trayStatus':
-          return trayController ? trayController.status() : null
-        case 'getShortcuts':
-          return {
-            shortcuts: shortcutManager ? shortcutManager.status() : null,
-            globalPtt: globalPttController
-              ? globalPttController.capability()
-              : detectGlobalPttCapability({ platform: process.platform, env: process.env }),
-            hotkey: shortcut,
-            voiceHotkey: voiceShortcut,
-            shortcutConflicts,
-            controlNumbers: supportsAxTree(),
-          }
-        case 'setShortcuts': {
-          if (!shortcutManager) return { ok: false, error: '快捷键管理未就绪' }
-          setShortcutRecording(false)
-          const result = shortcutManager.update(data)
-          return {
-            ...result,
-            globalPtt: globalPttController ? globalPttController.capability() : null,
-            hotkey: shortcut,
-            voiceHotkey: voiceShortcut,
-            shortcutConflicts,
-          }
-        }
-        case 'resetShortcuts': {
-          if (!shortcutManager) return { ok: false, error: '快捷键管理未就绪' }
-          setShortcutRecording(false)
-          const result = shortcutManager.reset()
-          return {
-            ...result,
-            globalPtt: globalPttController ? globalPttController.capability() : null,
-            hotkey: shortcut,
-            voiceHotkey: voiceShortcut,
-            shortcutConflicts,
-          }
-        }
-        case 'selection':
-          return data ? armSelection(data) : selection?.close()
-        case 'dictation':
-          if (!data) return disableDictation()
-          if (data === 'clear') {
-            if (dictationRules) dictationRules = dictionary([])
-            return true
-          }
-          if (!canDictate()) throw Error('请在 macOS 桌面启用本地控件读取，关闭引导、预演和实时语音并停止当前任务')
-          const replace = dictionary(data)
-          if (!dictationRules && !globalShortcut.register(dictationKey, () => {
-            if (dictationRules && canDictate()) void globalPttController.trigger(dictationKey)
-          })) throw Error('Control + Option + V 已被占用')
-          dictationRules = replace
-          return true
-        case 'setShortcutRecording':
-          return setShortcutRecording(data === true)
-        case 'globalPttEvent': {
-          if (!globalPttController || !data || typeof data !== 'object') return false
-          if (data.action === 'mic-lost' || data.action === 'mic-error' || data.action === 'cancel') {
-            return await globalPttController.cancel(data.reason || data.action, data.pttId ?? undefined)
-          }
-          return false
-        }
-        case 'liveStart':
-          return await startLive(data)
-        case 'liveStop':
-          stopLive('user_stopped')
-          return { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
-        case 'liveScreenShare':
-          return setLiveScreenShare(data)
-        case 'liveInterrupt': {
-          const live = activeLive()
-          live?.interrupt('user_interrupt', data && typeof data === 'object' ? { playedMs: data.playedMs } : undefined)
-          const st = live?.status()
-          return st
-            ? formatLiveState(st.provider || (live === openaiRealtime ? 'openai' : 'gemini'), st)
-            : { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
-        }
-        case 'liveContinue':
-        case 'liveDismissPaused': {
-          const live = activeLive()
-          await applyPausedChoice(live, op, data)
-          if (activeLive() !== live) throw Error('实时语音连接已变化')
-          const status = live.status()
-          const next = formatLiveState(status.provider || (live === openaiRealtime ? 'openai' : 'gemini'), status)
-          send('liveState', next)
-          return next
-        }
-        case 'livePlaybackEnded':
-          activeLive()?.notifyPlaybackEnded(data)
-          break
-        case 'review':
-          stopSpeaking('review')
-          // Account for the confirmation click while the panel still owns
-          // focus, before resolving the approval and restoring the target.
-          if (data.accept === true && data.id === session.approval?.id &&
-              process.platform === 'win32' && control?.focusState().panel) control.observe()
-          session.review(data.id, data.accept === true, { verifyInput: data.verifyInput === true })
-          break
-        case 'pause':
-          yieldController?.cancel?.('manual-pause')
-          supersedeSpeech({ pause: true })
-          activeLive()?.interrupt('paused')
-          session.takeOver()
-          break
-        case 'resume':
-          yieldController?.cancel?.('manual-resume')
-          supersedeSpeech()
-          session.resume()
-          break
-        case 'fault':
-          fault(String(data).slice(0, 180))
-          break
-        case 'reset':
-          stopLive('reset')
-          stopMic('reset')
-          if (sessionMemoryControl) sessionMemoryControl.clear()
-          else session.forget()
-          break
-        case 'quit':
-          if (trayController?.status().trayEnabled) win.close()
-          else if (trayController) trayController.quit()
-          else app.quit()
-          break
-        case 'quitApp':
-          if (trayController) trayController.quit()
-          else app.quit()
-          break
-        case 'minimize':
-          if (!control) win.minimize()
-          break
-        case 'maximize':
-          if (!control) win.isMaximized() ? win.unmaximize() : win.maximize()
-          break
-      }
+      if (typeof op === 'string') return await handlers[op]?.(data, op)
     } catch (e) {
       return { error: e.message }
     } finally {

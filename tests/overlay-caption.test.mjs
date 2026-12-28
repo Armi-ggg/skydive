@@ -271,9 +271,9 @@ test('loading the renderer mid-capture cannot replay stale pointers or control n
 
 test('ending a live session drops its drawings and the reply on screen or still waiting', () => {
   const marks = []
-  const names = ['stopLiveFrameLoop', 'activeLive', 'audio', 'send', 'session', 'mark']
+  const names = ['stopLiveFrameLoop', 'activeLive', 'audio', 'send', 'session', 'mark', 'dropReply']
   const run = new Function(...names, 'let liveRun = 0, sharedLive, openaiRealtime, liveMic\n' +
-    between("function stopLive(reason = 'closed') {", 'async function startLive') + '\nstopLive()')
+    between('function stopLive(reason =', 'async function connectLive') + '\nstopLive()')
   const stop = (live) => run(() => {}, () => live, { releaseInput() {}, stopOutput() {} }, () => {}, {}, (a) => marks.push(a))
   stop(null)
   assert.deepEqual(marks, [])
@@ -381,8 +381,7 @@ test('a reply keeps joined emoji whole, also where it is cut', () => {
 })
 
 test('a live session takes its reply and drawings off the screen when it ends', () => {
-  for (const from of ['if (openaiRealtime !== live) return\n          openaiRealtime = null', 'if (sharedLive !== live) return\n        sharedLive = null'])
-    assert.match(between(from, 'endMic'), /dropReply\(\)\n\s+mark\(\{ name: 'clearLive' \}\)/)
+  // Both providers exercise this path in live-playback.test.mjs.
   const run = new Function('mark', between('function dropReply()', '\n}\n') + '\n}\ndropReply()')
   const caption = { hidden: true, dataset: {} }
   const show = (m) => applyOverlayAction(null, null, m, { caption })

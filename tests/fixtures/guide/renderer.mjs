@@ -2,24 +2,23 @@
 // with the same lightweight DOM/screen fixtures used by guide.test.mjs.
 // No Electron, provider requests, desktop input, or screen capture are required.
 import { readFileSync } from 'node:fs'
+import { controlHandlers } from '../../helpers/control-handlers.mjs'
 import { createOneShotGuide } from '../../../desktop/one-shot-guide.mjs'
 import { mountOneShotGuide } from '../../../ui/one-shot-guide.mjs'
 import { createGuideFixture, createMockDocument } from './scenarios.mjs'
 
-const renderer = readFileSync(new URL('../../../ui/app.mjs', import.meta.url), 'utf8')
-const host = readFileSync(new URL('../../../desktop/main.mjs', import.meta.url), 'utf8')
+const renderer = readFileSync(new URL('../../../ui/app.mjs', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+const host = readFileSync(new URL('../../../desktop/main.mjs', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
 function between(src, start, end) {
   const from = src.indexOf(start)
   const to = src.indexOf(end, from + start.length)
   if (from < 0 || to < 0) throw Error('One-shot guide wiring changed; update fixture')
   return src.slice(from + start.length, to)
 }
-const bindings = between(renderer, '// 10. One-shot guide & read-only screen suggestions', '// 11. Microphone readiness status')
+const bindings = between(renderer, 'function bindOneShotGuide() {', '\n}\n\nfunction bindMicStatus()')
 const event = between(renderer, "case 'oneShotGuideState':", "case 'voiceReadiness':").replace(/\bbreak\s*$/, '')
 const escapeGuide = between(renderer, "if ($('oneShotGuideSlot') && !$('oneShotGuideSlot').hidden) {", 'if (workflowsOpen) {').trim()
 const handleEscape = new Function('$', 'native', 'call', 'e', escapeGuide.slice(0, escapeGuide.lastIndexOf('}')))
-const ipc = between(host, "case 'oneShotGuide': {", "case 'micState':")
-const handleIpc = new (Object.getPrototypeOf(async () => {}).constructor)('data', 'app', 'oneShotGuide', 'updateLanguage', ipc.slice(0, ipc.lastIndexOf('}')))
 const mount = new Function('$', 'mountOneShotGuide', 'lang', 'en', 'native', 'call', 'pick', 't', 'cfg', 'field', 'shellMode',
   'let oneShotGuideUi;\n' + bindings + '\nreturn oneShotGuideUi;')
 const applyEvent = new Function('$', 'data', 'oneShotGuideUi', 'lang', 'en', 'shellMode', 'cfg', event)
@@ -70,7 +69,9 @@ export async function guideRenderer({ locale = 'en', osLocale = locale, native =
   })
   const call = (_op, data) => {
     calls.push(data)
-    return (pending = handleIpc(data, { getLocale: () => osLocale }, guide, lang))
+    return (pending = controlHandlers({
+      app: { getLocale: () => osLocale }, oneShotGuide: guide, updateLanguage: lang,
+    }).oneShotGuide(data))
   }
   const cfg = { desktop }
   const shellMode = 'panel'

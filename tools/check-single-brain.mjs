@@ -114,6 +114,11 @@ function addAudioMetrics({ pcm, events }, start, clicks, dispatches) {
 async function fixture() {
   report.fixtureRequests = 0
   server = createServer(async (req, res) => {
+    // The local connection pool warms its socket before the first inference.
+    if (req.method === 'GET' && req.url === '/v1/models' && !req.headers.authorization) {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"data":[]}')
+      return
+    }
     try {
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
@@ -206,8 +211,10 @@ async function run(options) {
   check(!before.settings.desktop && before.voice, 'practice or speech pack unavailable')
   await $('config').press('Enter')
   check((await $('target').inputValue()) === 'lab', 'desktop mode blocked')
+  await $('tabModels').click()
   await $('mode').selectOption(route === 'vision' ? 'deepseek' : 'vision')
   if (route === 'vision') await $('brain').selectOption(brain)
+  await $('tabGeneral').click()
   await $('speed').selectOption('fast')
   await $('incremental').setChecked(!baseline)
   if (route === 'vision' && !baseline) await $('continuous').setChecked(continuous)
@@ -233,6 +240,25 @@ async function run(options) {
           return (await ctx.decodeAudioData(data.buffer)).duration * 1000
         }, wave.toString('base64'))
       : 0
+  // On macOS the Chromium file microphone can deliver only silence.
+  // For the offline trial feed the same WAV as a MediaStream. The app's
+  // worklet, ASR, planner and actual canvas events are still measured.
+  if (!env && process.platform === 'darwin') {
+    await page.evaluate(async encoded => {
+      const context = new AudioContext()
+      const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0))
+      const buffer = await context.decodeAudioData(bytes.buffer)
+      navigator.mediaDevices.getUserMedia = async () => {
+        const stream = context.createMediaStreamDestination()
+        const source = context.createBufferSource()
+        source.buffer = buffer
+        source.connect(stream)
+        await context.resume()
+        source.start(context.currentTime + 0.25)
+        return stream.stream
+      }
+    }, wave.toString('base64'))
+  }
   report.stage = 'PCM clock sync'
   const meter = await app.evaluateHandle(meterAudio, page.url())
   report.stage = 'speech'

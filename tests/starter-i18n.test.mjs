@@ -1,5 +1,6 @@
+import { controlHandlers } from './helpers/control-handlers.mjs'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -69,11 +70,6 @@ test('unsaved starters follow the interface language, saved ones stay', (t) => {
 })
 
 test('the first tray menu names the starters in the interface language, not the system one', (t) => {
-  // Runs the lines the main process runs when the interface reports its language.
-  const main = readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8')
-  const start = main.indexOf("case 'boot':") + "case 'boot':".length
-  const boot = new Function('data', 'trayController', 'quickActionStore',
-    'let updateLanguage\n' + main.slice(start, main.indexOf('if (!speechPrefsInitialized)', start)))
   for (const [system, language, name] of [
     ['en-US', 'pt', 'Traduzir'], ['pt-BR', 'en', 'Translate'], ['zh-CN', 'es', 'Traducir'], ['en-US', 'zh', '翻译一下'],
   ]) {
@@ -95,7 +91,9 @@ test('the first tray menu names the starters in the interface language, not the 
     })
     tray.setPreferences({ trayEnabled: true })
     menus.length = 0
-    boot(language, tray, store)
+    controlHandlers({
+      trayController: tray, quickActionStore: store, speechPrefsInitialized: true, capabilities() {},
+    }).boot(language)
     assert.ok(menus.length > 0)
     for (const menu of menus) assert.ok(menu.includes(name), `${system} → ${language}: ${menu.slice(0, 300)}`)
   }

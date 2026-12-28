@@ -385,6 +385,8 @@ export const ptBR = {
   'Enter a first command (optional)': 'Informe um primeiro comando (opcional)',
   'Enter 1 to 120 characters to find.': 'Informe de 1 a 120 caracteres para localizar.',
   'Text is empty, too long or contains control characters.': 'O texto está vazio, é longo demais ou contém caracteres de controle.',
+  'No action verified': 'Nenhuma ação verificada',
+  'Preview complete (no input sent)': 'Prévia concluída (nenhuma entrada enviada)',
   'No action was taken. Check the screen to confirm the result.': 'Nenhuma ação foi executada. Confira o resultado na tela.',
   'Action interrupted. Give a new instruction.': 'Ação interrompida. Dê uma nova instrução.',
   'No visible change detected. Check the screen to confirm the result.': 'Nenhuma mudança visível detectada. Confira o resultado na tela.',

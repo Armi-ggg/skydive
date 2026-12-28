@@ -6032,8 +6032,7 @@ function setupJourneyCall(op, data) {
   return call(op, data)
 }
 
-function initIntegratedWidgets() {
-  // 1. Settings 4-tab navigation (General / Permissions / Models / Extensions)
+function bindSettingsTabs() {
   const tabBar = $('settingsTabs')
   if (tabBar) {
     const tabs = [...tabBar.querySelectorAll('[role="tab"]')]
@@ -6056,8 +6055,9 @@ function initIntegratedWidgets() {
     })
   }
   setSettingsTab('general')
+}
 
-  // 2. Appearance & capsule theme/size/reduced-motion preferences
+function bindAppearance() {
   applyAppearancePrefs({ ...readSavedAppearance(), persist: false })
   if ($('themeSelect')) $('themeSelect').onchange = () => applyAppearancePrefs({ theme: $('themeSelect').value })
   if ($('capsuleSizeSelect')) {
@@ -6070,8 +6070,9 @@ function initIntegratedWidgets() {
   if ($('observerLocalProvider')) $('observerLocalProvider').onchange = () => { syncObserverLocalRows(); notice() }
   if ($('autoResumeOnYield')) $('autoResumeOnYield').onchange = notice
   if ($('experimentalAlignmentMode')) $('experimentalAlignmentMode').onchange = notice
+}
 
-  // 3. Yield countdown notice
+function bindYieldNotice() {
   if ($('yieldNotice')) {
     yieldNotice = mountYieldNotice($('yieldNotice'), {
       lang,
@@ -6080,8 +6081,9 @@ function initIntegratedWidgets() {
       onStop: () => call('stop').catch(report),
     })
   }
+}
 
-  // 4. Progress bubble & step drawer
+function bindProgress() {
   if ($('progressHost')) {
     progressBubble = mountProgressBubble($('progressHost'), {
       locale: lang,
@@ -6096,8 +6098,9 @@ function initIntegratedWidgets() {
       },
     })
   }
+}
 
-  // 5. Full panel ↔ Capsule shell
+function bindCapsule() {
   if ($('capsuleHost')) {
     const savedApp = readSavedAppearance()
     capsuleShellUi = mountCapsule(
@@ -6154,8 +6157,9 @@ function initIntegratedWidgets() {
   if ($('hideToTrayBtn')) {
     $('hideToTrayBtn').onclick = () => setShellMode('tray')
   }
+}
 
-  // 6. App Privacy Policy
+function bindAppPolicy() {
   if ($('appPolicyMount')) {
     if (native) {
       appPolicyUi = mountAppPolicy($('appPolicyMount'), {
@@ -6219,8 +6223,9 @@ function initIntegratedWidgets() {
     }
   }
   refreshPrivacyStatus(privacyState)
+}
 
-  // 7. Quick Actions capsule, fill card, and manager panel
+function bindQuickActions() {
   if (!native) {
     browserQuickActions = createBrowserQuickActionStorage(globalThis.localStorage, { language: lang })
     cachedQuickActions = browserQuickActions.list()
@@ -6303,8 +6308,9 @@ function initIntegratedWidgets() {
     })
   }
   syncQuickActionsList(cachedQuickActions)
+}
 
-  // 8. Preferences & voice memory confirmation
+function bindPreferences() {
   const prefHistory = []
   const runOfflinePref = async (action, p = {}) => {
     const snap = () => {
@@ -6387,8 +6393,9 @@ function initIntegratedWidgets() {
   if ($('managePrefsBtn')) {
     $('managePrefsBtn').onclick = () => openSettingsAt('extensions', $('preferencesDrawer'))
   }
+}
 
-  // 9. Desktop companion & preview
+function bindCompanion() {
   const companionSkins = createSkinStore({ storage: globalThis.localStorage })
   let savedCompanionCfg = { enabled: false, theme: 'system', size: 'md', clickThrough: false }
   try {
@@ -6424,8 +6431,9 @@ function initIntegratedWidgets() {
       },
     })
   }
+}
 
-  // 10. One-shot guide & read-only screen suggestions
+function bindOneShotGuide() {
   const dismissGuide = () => {
     $('oneShotGuideSlot').dataset.guideDismissal = 'closed'
     if (native) void call('oneShotGuide', { action: 'stop', reason: 'dismiss' }).catch(() => {})
@@ -6503,8 +6511,9 @@ function initIntegratedWidgets() {
       }
     }
   }
+}
 
-  // 11. Microphone readiness status
+function bindMicStatus() {
   if ($('micStatusHost')) {
     micStatusUi = mountMicStatus($('micStatusHost'), {
       lang: en ? 'en' : 'zh',
@@ -6519,8 +6528,9 @@ function initIntegratedWidgets() {
     })
     $('micStatusHost').hidden = true
   }
+}
 
-  // 12. Document tools (inline & dialog)
+function bindDocumentTools() {
   if ($('documentToolsMount')) {
     const docCall = native
       ? (action, payload) => call('documentTools', { action, ...payload })
@@ -6542,13 +6552,15 @@ function initIntegratedWidgets() {
   for (const id of ['openDocToolsDialogBtn', 'deskDocTools', 'studioDocsBtn']) {
     if ($(id)) $(id).onclick = () => openDocumentTools()
   }
+}
 
-  // 13. Calendar draft preview
+function bindCalendar() {
   for (const id of ['openCalendarPreviewBtn', 'deskCalendar', 'studioCalendarBtn']) {
     if ($(id)) $(id).onclick = () => openCalendarDraftPreview()
   }
+}
 
-  // 14. Mac background & isolated workflow buttons
+function bindBackgroundControls() {
   if ($('diagnoseMacBgBtn')) {
     $('diagnoseMacBgBtn').onclick = async () => {
       if (!native) return
@@ -6568,8 +6580,9 @@ function initIntegratedWidgets() {
       if (native) call('isolatedWorkflow', { action: 'start', workflow, actionLimit }).catch(report)
     }
   }
+}
 
-  // 15. Setup journey, update sources, offline update, diagnostics
+function bindSetupJourney() {
   if ($('setupJourneyHost')) {
     const setupCallbacks = native
       ? createSkyCallbacks(setupJourneyCall)
@@ -6681,8 +6694,9 @@ function initIntegratedWidgets() {
   }
   window.addEventListener('online', () => setupJourneyUi?.update?.({ offline: false }))
   window.addEventListener('offline', () => setupJourneyUi?.update?.({ offline: true }))
+}
 
-  // 16. Model reasoning effort & local dual status
+function bindModelEffort() {
   if ($('modelEffortMount')) {
     modelEffortUi = mountModelEffort($('modelEffortMount'), {
       locale: en ? 'en' : 'zh',
@@ -6708,6 +6722,25 @@ function initIntegratedWidgets() {
       })
     }
   }
+}
+
+function initIntegratedWidgets() {
+  bindSettingsTabs()
+  bindAppearance()
+  bindYieldNotice()
+  bindProgress()
+  bindCapsule()
+  bindAppPolicy()
+  bindQuickActions()
+  bindPreferences()
+  bindCompanion()
+  bindOneShotGuide()
+  bindMicStatus()
+  bindDocumentTools()
+  bindCalendar()
+  bindBackgroundControls()
+  bindSetupJourney()
+  bindModelEffort()
 
   // Unified cleanup on window unload
   window.addEventListener(

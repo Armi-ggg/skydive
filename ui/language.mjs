@@ -465,6 +465,8 @@ const translations = {
   '输入第一条桌面指令（可选）': 'Enter a first command (optional)',
   '请提供 1 到 120 个字符的查找内容': 'Enter 1 to 120 characters to find.',
   '文字为空、过长或含有控制字符': 'Text is empty, too long or contains control characters.',
+  '未执行操作，结果未核实': 'No action verified',
+  '预演完成（未执行真实输入）': 'Preview complete (no input sent)',
   '尚未执行操作，无法确认结果，请检查屏幕': 'No action was taken. Check the screen to confirm the result.',
   '操作已中断，请重新下令': 'Action interrupted. Give a new instruction.',
   '未观察到界面变化，无法确认操作结果，请检查屏幕':
@@ -2024,6 +2026,8 @@ const spanishTranslations = {
   "Enter a first command (optional)": "Escribe un primer comando (opcional)",
   "Enter 1 to 120 characters to find.": "Ingresa entre 1 y 120 caracteres para buscar.",
   "Text is empty, too long or contains control characters.": "El texto está vacío, es demasiado largo o contiene caracteres de control.",
+  "No action verified": "Sin acción verificada",
+  "Preview complete (no input sent)": "Vista previa lista (sin enviar entradas)",
   "No action was taken. Check the screen to confirm the result.": "No se realizó ninguna acción. Revisa la pantalla para confirmar el resultado.",
   "Action interrupted. Give a new instruction.": "Acción interrumpida. Da una nueva instrucción.",
   "No visible change detected. Check the screen to confirm the result.": "No se detectaron cambios visibles. Revisa la pantalla para confirmar el resultado.",

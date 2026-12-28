@@ -16,7 +16,6 @@ import {
   isSubmitKey,
 } from './safety-floor.mjs'
 import { containsSecretOrSensitive } from './workflows.mjs'
-import { untilAbort } from './planning-turn.mjs'
 
 export const SAME_SPOT_RADIUS = 8
 export const NEARBY_CLICK_RADIUS = 40
@@ -507,7 +506,9 @@ export function createTaskProgress({
     }
 
     const lastAct = lastDispatched?.action
-    if (visibleChanged && !isFramePingPong && !loopedUrl) {
+    const sameRetry = stallEpisode?.dispatchSeqAtSuggest === dispatchSeq &&
+      lastObservation?.frameHash === frameHash && lastObservation?.focus === focus
+    if (visibleChanged && !isFramePingPong && !loopedUrl && !sameRetry) {
       // Genuine forward progress resets no-change click/scroll/read-only counters.
       nearbyNoChange = null
       noChangeScrollStreak = 0
@@ -544,7 +545,7 @@ export function createTaskProgress({
       frameHash,
       url: obs.url ? normalizeUrl(obs.url) : lastObservation?.url ?? '',
       visibleChanged,
-      isFramePingPong,
+      isFramePingPong: isFramePingPong || Boolean(sameRetry && lastObservation?.isFramePingPong),
     }
 
     if (loopedUrl) {
@@ -700,6 +701,9 @@ export function createTaskProgress({
       const recent = mutatingHistory.slice(-4)
       if (recent.some((entry) => actionMatchesForLoop(entry, probe, nearbyRadius))) return true
     }
+    // A repeating key sequence on genuinely new pages can be forward progress.
+    // Use the visual loop above, and the dedicated scroll detector for churn.
+    if (lastObservation?.visibleChanged && !lastObservation.isFramePingPong) return false
     if (mutatingHistory.length < 2) return false
     const prev2 = mutatingHistory.at(-2)
     const prev1 = mutatingHistory.at(-1)
@@ -1001,94 +1005,4 @@ export function planStableBatch(
     deferred: list.slice(flat.length),
     reason: 'stable_independent_batch',
   }
-}
-
-export async function executeStableBatch({
-  batch,
-  signal,
-  initialFocus,
-  focus = () => initialFocus,
-  verifyStep,
-  perform,
-  progress = null,
-  onStepStart,
-  onStepComplete,
-  onReplan,
-}) {
-  const actions = Array.isArray(batch) ? batch : batch?.actions ?? []
-  const executed = []
-  let verifiedCount = 0
-
-  for (let i = 0; i < actions.length; i++) {
-    if (signal?.aborted) {
-      return { status: 'aborted', reason: 'aborted', executed, remaining: actions.slice(i), verifiedCount }
-    }
-    const a = actions[i]
-    if (initialFocus !== undefined && focus() !== initialFocus) {
-      const remaining = actions.slice(i)
-      onReplan?.({ reason: 'focus', index: i, action: a, executed, remaining })
-      return { status: 'replan', reason: 'focus', executed, remaining, verifiedCount }
-    }
-
-    if (typeof verifyStep === 'function') {
-      let check
-      try {
-        check = await (signal ? untilAbort(verifyStep(a, { index: i, executed: executed.slice(), signal }), signal) : verifyStep(a, { index: i, executed: executed.slice(), signal }))
-      } catch (error) {
-        if (signal?.aborted) {
-          return { status: 'aborted', reason: 'aborted', executed, remaining: actions.slice(i), verifiedCount }
-        }
-        const remaining = actions.slice(i)
-        const reason = error?.reason || 'capture'
-        onReplan?.({ reason, index: i, action: a, executed, remaining })
-        return { status: 'replan', reason, executed, remaining, verifiedCount }
-      }
-      verifiedCount++
-      if (signal?.aborted) {
-        return { status: 'aborted', reason: 'aborted', executed, remaining: actions.slice(i), verifiedCount }
-      }
-      if (!check?.ok) {
-        const remaining = actions.slice(i)
-        const reason = check?.reason || 'target'
-        onReplan?.({ reason, index: i, action: a, executed, remaining })
-        return { status: 'replan', reason, executed, remaining, verifiedCount }
-      }
-    }
-
-    if (initialFocus !== undefined && focus() !== initialFocus) {
-      const remaining = actions.slice(i)
-      onReplan?.({ reason: 'focus', index: i, action: a, executed, remaining })
-      return { status: 'replan', reason: 'focus', executed, remaining, verifiedCount }
-    }
-
-    onStepStart?.(a, i)
-    const entry = progress?.markDispatched(a, { focus: focus() })
-    try {
-      await perform(a, signal)
-    } catch (error) {
-      const dispatched =
-        error?.dispatched === true ||
-        error?.code === 'ETIMEDOUT' ||
-        error?.name === 'TimeoutError' ||
-        /timeout|超时|receipt/i.test(error?.message || '')
-      if (dispatched && entry) {
-        const pause = progress.markDispatchedTimeout(entry, { reason: error?.reason || 'timeout' })
-        return {
-          status: 'uncertain',
-          reason: pause?.kind || 'timeout_uncertain',
-          executed,
-          remaining: actions.slice(i + 1),
-          uncertainAction: a,
-          pause,
-          verifiedCount,
-        }
-      }
-      throw error
-    }
-    progress?.confirmDispatched(entry, { verified: true })
-    executed.push(a)
-    onStepComplete?.(a, i)
-  }
-
-  return { status: 'completed', reason: 'ok', executed, remaining: [], verifiedCount }
 }

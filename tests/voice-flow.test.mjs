@@ -1,3 +1,4 @@
+import { controlHandlers } from './helpers/control-handlers.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createAxContext, isAxClick, modelAction, resolveAxBinding } from '../src/actions.mjs'
@@ -1204,12 +1205,8 @@ test('muting a committed flow preserves its in-flight visual lease and stops aud
 })
 
 test('an explicit mic mute never enters PTT startup, and ordinary cleanup cancels', async () => {
-  const { readFileSync } = await import('node:fs')
-  const { runInNewContext } = await import('node:vm')
-  const main = readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8')
-  const route = main.match(/case 'mic':[^]*?(?=case 'setTrayPreferences':)/)[0]
   const stops = []
-  const dispatch = runInNewContext(`async data => { switch ('mic') { ${route} } }`, {
+  const { mic: dispatch } = controlHandlers({
     stopMic: (...args) => stops.push(args),
     startMic: () => assert.fail('mute cannot start recording'),
   })
