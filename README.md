@@ -33,6 +33,12 @@
   <b>English</b>　·　<a href="README.zh-CN.md"><strong>简体中文</strong></a>　·　<a href="#capsule-skywing">Capsule &amp; Skywing</a>　·　<a href="#download">Install</a>　·　<a href="#privacy">Models &amp; Privacy</a>　·　<a href="#faq">FAQ</a>　·　<a href="https://valen-team.github.io/open-skydive/">Docs</a>
 </p>
 
+<div align="center">
+
+🚀 **[Follow Valen-Team](https://github.com/Valen-Team)**
+
+</div>
+
 - **Install and speak right away.** Native packages for macOS, Windows and Linux come with offline English/Mandarin speech built in—no terminal, no runtime setup, and no API key required to try it.
 - **See every step, interrupt or change course anytime.** Shrink the bar into a sleek floating capsule that shows what it's doing and asks before key actions; speak up or press **Esc** mid-task to pause, ask what happened, or steer it differently.
 - **Unfamiliar with an app? Switch to Guide only.** Ask for a read-only hint and Open Skydive highlights where to click on screen without touching your mouse or keyboard.

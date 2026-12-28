@@ -33,6 +33,12 @@
   <a href="README.md"><strong>English</strong></a>　·　<b>简体中文</b>　·　<a href="#capsule-skywing">悬浮胶囊与 Skywing</a>　·　<a href="#download">安装</a>　·　<a href="#privacy">模型与隐私</a>　·　<a href="#faq">常见问题</a>　·　<a href="https://valen-team.github.io/zh-Hans/open-skydive/">完整文档</a>
 </p>
 
+<div align="center">
+
+🚀 **[Follow Valen-Team](https://github.com/Valen-Team)**
+
+</div>
+
 - **下载即用，自带离线语音。** macOS、Windows 和 Linux 都有开箱即用的安装包，内置中英文离线语音识别，不用配环境、不用开终端，打开就能直接开口试用。
 - **干活过程看得见，随时能打断、能改口。** 收窄成轻巧的悬浮胶囊停在桌边，每一步动作和确认都在眼前；做到一半想改主意，直接开口或按 **Esc** 就能停下重来。
 - **软件不会用？让它“只教我”。** 打开只读引导模式，它只在屏幕上圈出下一步该点哪里，不碰你的鼠标和键盘，由你自己动手。
