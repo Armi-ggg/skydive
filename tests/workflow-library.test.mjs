@@ -13,9 +13,24 @@ const ids = options => workflowResults(items, options).map(w => w.id)
 
 test('search ignores accents and checks only names, descriptions and parameter names', () => {
   assert.deepEqual(ids({ query: '  MES   RELATÓRIO rascunho ' }), ['draft'])
+  for (const query of ['mes', 'mês', 'me\u0302s']) {
+    assert.deepEqual(ids({ query }), ['draft'])
+  }
   assert.deepEqual(ids({ query: 'searchable' }), [])
   assert.deepEqual(ids({ query: 'draft' }), [])
   assert.deepEqual(ids({ query: '  ' }), ['draft', 'final', 'third'])
+})
+
+test('search distinguishes Hindi and Bengali vowel signs in every searchable field', () => {
+  const words = ['दिन', 'दान', 'দিন', 'দান']
+  const byName = words.map(name => ({ name }))
+  const byDescription = words.map(description => ({ name: 'Task', description }))
+  const byParameter = words.map(name => ({ name: 'Task', params: [{ name }] }))
+  for (const [index, query] of words.entries()) {
+    for (const workflows of [byName, byDescription, byParameter]) {
+      assert.deepEqual(workflowResults(workflows, { query }), [workflows[index]], query)
+    }
+  }
 })
 
 test('filters combine with search and keep workflow scope distinct', () => {
