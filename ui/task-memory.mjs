@@ -59,7 +59,11 @@ export function installTaskMemory({ call, t, $, manage }) {
           render()
           $('taskMemoryTitle').focus()
         }),
-        button('删除', () => run({ action: 'remove', id: item.id })))
+        button('删除', async () => {
+          const ok = await run({ action: 'remove', id: item.id })
+          // Only a successful delete of the edited item ends that edit; a late reply after the user moved on is ignored.
+          if (ok && editing?.id === item.id) resetForm()
+        }))
       return row
     }))
     $('taskMemoryPreview').hidden = !previewing
