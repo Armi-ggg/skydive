@@ -856,6 +856,23 @@ footer {
   margin-right: auto;
   color: #8f4d00;
 }
+.checkpointStatus {
+  margin: 6px 0 0;
+  padding: 4px 9px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  background: #fff2de;
+  color: #8f4d00;
+}
+.checkpointStatus[data-kind='saved'] {
+  background: #e6f6ef;
+  color: #19654c;
+}
+.checkpointStatus[data-kind='error'] {
+  background: #fdecec;
+  color: #a61c1c;
+}
 #pausedLabel:not([hidden]) ~ #resume {
   margin: 0;
 }

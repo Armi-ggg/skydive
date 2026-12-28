@@ -3,6 +3,7 @@ import { createRehearsalButton } from './workflow-rehearsal.mjs'
 import { mountWorkflowLibrary } from './workflow-library.mjs'
 import { installStudio } from './studio.mjs'
 import { computeComposerState } from './composer-status.mjs'
+import { pausedCheckpointNotice } from './checkpoint-status.mjs'
 import { codexEffortFor, DEFAULT_OPENAI_MODEL, OPENAI_MODELS } from '../src/openai-models.mjs'
 import { inspectApiKey, isLoopbackUrl, providerHost, requiresProviderConfirmation } from '../src/key-detect.mjs'
 import { installImportReview } from './import-review.mjs'
@@ -843,6 +844,15 @@ function render(state) {
   if (!liveRevision && !$('revise').hidden && !canRevise && field.value === revisionPrefix) field.value = ''
   $('revise').hidden = !canRevise
   $('pausedLabel').hidden = $('stopLabel').hidden = !canRevise && !state.followUp
+  const checkpointStatusEl = $('checkpointStatus')
+  if (checkpointStatusEl) {
+    const notice = pausedCheckpointNotice(state, t)
+    checkpointStatusEl.hidden = !notice
+    checkpointStatusEl.textContent = notice ? notice.text : ''
+    checkpointStatusEl.title = notice ? notice.text : ''
+    if (notice) checkpointStatusEl.dataset.kind = notice.kind
+    else delete checkpointStatusEl.dataset.kind
+  }
   if (state.followUp) $('status').scrollTop = 0
   const resumeLabel = $('resumeLabel')
   if (resumeLabel) resumeLabel.textContent = t(walkthroughState?.active ? '继续引导' : '继续执行')
