@@ -19,6 +19,7 @@ Usage: install.sh [options]
 Options:
   --version X.Y.Z       Install a specific release version
   --install-dir DIR     Target directory (/Applications or ~/Applications on macOS; ~/.local/opt/open-skydive on Linux)
+                        Relative paths on portable Linux are resolved from the current directory.
   --bin-dir DIR         Directory for the open-skydive launcher on portable Linux (default: ~/.local/bin)
   --deb                 Install the Debian/Ubuntu .deb package using sudo apt-get
   --base-url URL        Override the GitHub releases base URL
@@ -212,6 +213,16 @@ case "$OS" in
     else
       ASSET_KEY="linux-x64-tar"
       [ -n "$INSTALL_DIR" ] || INSTALL_DIR="$HOME/.local/opt/open-skydive"
+      # Both the bin symlink and desktop entry need a target independent of cwd.
+      case "$INSTALL_DIR" in
+        /*) ;;
+        *)
+          here="$(pwd -P)"
+          # Command substitution strips trailing newlines. Never replace a sibling.
+          [ "$here" -ef . ] || { echo "Cannot safely resolve install directory" >&2; exit 1; }
+          INSTALL_DIR="${here%/}/$INSTALL_DIR"
+          ;;
+      esac
     fi
     ;;
   *)
