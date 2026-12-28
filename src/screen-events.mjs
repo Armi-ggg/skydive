@@ -628,6 +628,9 @@ export class ScreenEventBuffer {
   #geometryChanged = false
   #policyChanged = false
   #lastError = null
+  #unchangedCount = 0
+  #unchangedSinceTs = null
+  #lastChangeTs = null
 
   constructor({ maxEvents = 16, maxAgeMs = 15_000, now = () => Date.now() } = {}) {
     this.maxEvents = Math.max(1, Math.min(64, maxEvents))
@@ -652,6 +655,9 @@ export class ScreenEventBuffer {
     this.#activePopups.clear()
     this.#closedPopups.clear()
     this.#lastError = null
+    this.#unchangedCount = 0
+    this.#unchangedSinceTs = null
+    this.#lastChangeTs = null
     if (epoch !== undefined) this.#epoch = epoch
     if (policyRevision !== undefined) this.#policyRevision = policyRevision
     if (policy !== undefined) this.#policy = policy
@@ -680,6 +686,24 @@ export class ScreenEventBuffer {
 
   recordError(message) {
     this.#lastError = cleanText(message || 'observer_error', 120)
+  }
+
+  recordUnchanged({ seq, ts = this.now(), focus = this.#focus } = {}) {
+    if (this.#focus != null && focus != null && focus !== this.#focus) {
+      this.#dropped.focus++
+      return { recorded: false, reason: 'stale_focus' }
+    }
+    const stamp = Number.isFinite(ts) ? ts : this.now()
+    if (this.#unchangedSinceTs === null) this.#unchangedSinceTs = this.#lastChangeTs ?? stamp
+    this.#unchangedCount++
+    if (Number.isInteger(seq) && seq >= this.#latestSeq) this.#latestSeq = seq
+    this.#latestTs = Math.max(this.#latestTs, stamp)
+    return {
+      recorded: true,
+      unchangedCount: this.#unchangedCount,
+      unchangedSinceTs: this.#unchangedSinceTs,
+      elapsedSinceChangeMs: Math.max(0, stamp - this.#unchangedSinceTs),
+    }
   }
 
   prune(now = this.now()) {
@@ -795,6 +819,9 @@ export class ScreenEventBuffer {
 
     this.#events.push(event)
     while (this.#events.length > this.maxEvents) this.#events.shift()
+    this.#unchangedCount = 0
+    this.#unchangedSinceTs = null
+    this.#lastChangeTs = ts
     return { admitted: true, collapsed: false, event }
   }
 
@@ -821,6 +848,13 @@ export class ScreenEventBuffer {
       closedPopups: Object.freeze(blocked ? [] : [...this.#closedPopups.values()].map((p) => Object.freeze({ ...p }))),
       recentEvents: Object.freeze(events),
       dropped: Object.freeze({ ...this.#dropped }),
+      temporal: Object.freeze({
+        unchangedCount: this.#unchangedCount,
+        unchangedSinceTs: this.#unchangedSinceTs,
+        lastChangeTs: this.#lastChangeTs,
+        elapsedSinceChangeMs:
+          this.#unchangedSinceTs != null ? Math.max(0, now - this.#unchangedSinceTs) : 0,
+      }),
     })
   }
 }
@@ -828,7 +862,7 @@ export class ScreenEventBuffer {
 export function assessPlanningEvidence(
   context,
   request = {},
-  { now = Date.now(), maxStaleMs = 5_000, minConfidence = 0.65 } = {},
+  { now = Date.now(), maxStaleMs = 5_000, minConfidence = 0.65, stallAfterMs = null } = {},
 ) {
   const reasons = []
   if (context?.policyBlocked || isPolicyBlocked(request.policy)) {
@@ -880,6 +914,13 @@ export function assessPlanningEvidence(
     if (latest?.action === 'geometry_changed') reasons.push('geometry_changed')
     if (latest?.action === 'policy_changed') reasons.push('policy_changed')
     if (latest?.kind === 'scroll' && latest.detail?.oscillating) reasons.push('scroll_stalled')
+    if (
+      stallAfterMs != null &&
+      stallAfterMs > 0 &&
+      (context.temporal?.elapsedSinceChangeMs ?? 0) >= stallAfterMs
+    ) {
+      reasons.push('ui_stalled')
+    }
     if (latest?.requiresFreshFrame) reasons.push('insufficient_evidence')
     if (latest && latest.confidence < minConfidence) reasons.push('low_confidence')
 
@@ -918,6 +959,12 @@ export function observerPromptContext(context, { maxItems = 8 } = {}) {
     policyRevision: context.policyRevision,
     focus: context.focus,
     latestSeq: context.latestSeq,
+    ...(context.temporal?.unchangedCount > 0
+      ? {
+          unchangedCount: context.temporal.unchangedCount,
+          elapsedSinceChangeMs: context.temporal.elapsedSinceChangeMs,
+        }
+      : {}),
     activePopups: context.activePopups.map((p) => ({ id: p.id, role: p.role, label: p.label, seq: p.seq })),
     events: context.recentEvents.slice(-Math.max(1, maxItems)).map((e) => ({
       seq: e.seq,
