@@ -588,17 +588,19 @@ export function extractScreenEvents(previous, current, { delta = null, minConfid
           detail: { screen: cleanText(current.screen, 64) || null },
         }),
       )
-    } else if (delta?.kind === 'delta') {
+    } else if (delta?.kind === 'delta' || delta?.kind === 'full' || current.frameKey !== previous.frameKey) {
       events.push(
         makeEvent(current, {
           kind: 'page_change',
           action: 'visual_delta',
-          summary: `Unclassified visual change (${delta.rects.length} region${delta.rects.length === 1 ? '' : 's'})`,
+          summary: delta?.kind === 'delta'
+            ? `Unclassified visual change (${delta.rects.length} region${delta.rects.length === 1 ? '' : 's'})`
+            : 'Visual change or missing baseline',
           sources: ['frame'],
           confidence: 0.45,
           changedBbox: frameBbox,
           requiresFreshFrame: true,
-          detail: { rectCount: delta.rects.length },
+          detail: { rectCount: delta?.rects.length ?? 0 },
         }),
       )
     }
@@ -628,6 +630,9 @@ export class ScreenEventBuffer {
   #geometryChanged = false
   #policyChanged = false
   #lastError = null
+  #unchangedCount = 0
+  #unchangedSinceTs = null
+  #lastChangeTs = null
 
   constructor({ maxEvents = 16, maxAgeMs = 15_000, now = () => Date.now() } = {}) {
     this.maxEvents = Math.max(1, Math.min(64, maxEvents))
@@ -652,6 +657,9 @@ export class ScreenEventBuffer {
     this.#activePopups.clear()
     this.#closedPopups.clear()
     this.#lastError = null
+    this.#unchangedCount = 0
+    this.#unchangedSinceTs = null
+    this.#lastChangeTs = null
     if (epoch !== undefined) this.#epoch = epoch
     if (policyRevision !== undefined) this.#policyRevision = policyRevision
     if (policy !== undefined) this.#policy = policy
@@ -682,6 +690,55 @@ export class ScreenEventBuffer {
     this.#lastError = cleanText(message || 'observer_error', 120)
   }
 
+  #scopeError({ policy, epoch, policyRevision, focus }, currentPolicy = this.#policy) {
+    if (!isPolicyPermitted(currentPolicy) || isPolicyBlocked(policy)) {
+      this.#dropped.policy++
+      return 'policy_blocked'
+    }
+    if (epoch !== this.#epoch) {
+      this.#dropped.epoch++
+      return 'stale_epoch'
+    }
+    if (policyRevision !== this.#policyRevision) {
+      this.#dropped.policy++
+      return 'stale_policy_revision'
+    }
+    if (this.#focus != null && focus != null && focus !== this.#focus) {
+      this.#dropped.focus++
+      return 'stale_focus'
+    }
+  }
+
+  recordUnchanged({
+    seq, ts, policy, focus = this.#focus, epoch = this.#epoch, policyRevision = this.#policyRevision,
+  } = {}) {
+    const reason = this.#scopeError({ policy, epoch, policyRevision, focus })
+    if (reason) return { recorded: false, reason }
+    // Multiple events can describe one frame, but an unchanged tick must be
+    // a new observation and must never refresh evidence with an older clock.
+    if (!Number.isSafeInteger(seq) || seq <= this.#latestSeq) {
+      this.#dropped.late++
+      return { recorded: false, reason: 'late_report' }
+    }
+    const now = this.now()
+    const stamp = ts === undefined ? now : ts
+    if (!Number.isFinite(stamp) || stamp < this.#latestTs || stamp > now || now - stamp > this.maxAgeMs) {
+      this.#dropped.stale++
+      return { recorded: false, reason: 'expired' }
+    }
+    this.#focus ??= focus
+    this.#unchangedSinceTs ??= this.#lastChangeTs ?? stamp
+    this.#unchangedCount++
+    this.#latestSeq = seq
+    this.#latestTs = stamp
+    return {
+      recorded: true,
+      unchangedCount: this.#unchangedCount,
+      unchangedSinceTs: this.#unchangedSinceTs,
+      elapsedSinceChangeMs: stamp - this.#unchangedSinceTs,
+    }
+  }
+
   prune(now = this.now()) {
     const before = this.#events.length
     this.#events = this.#events.filter((e) => now - e.ts >= 0 && now - e.ts <= this.maxAgeMs)
@@ -697,22 +754,13 @@ export class ScreenEventBuffer {
 
   admit(event, { now = this.now(), policy = this.#policy, geometry = null } = {}) {
     if (!event || typeof event !== 'object') return { admitted: false, reason: 'invalid' }
-    if (!isPolicyPermitted(policy) || isPolicyBlocked(event.policy)) {
-      this.#dropped.policy++
-      return { admitted: false, reason: 'policy_blocked' }
-    }
-    if ((event.epoch ?? 0) !== this.#epoch) {
-      this.#dropped.epoch++
-      return { admitted: false, reason: 'stale_epoch' }
-    }
-    if ((event.policyRevision ?? 0) !== this.#policyRevision) {
-      this.#dropped.policy++
-      return { admitted: false, reason: 'stale_policy_revision' }
-    }
-    if (this.#focus != null && event.focus != null && event.focus !== this.#focus) {
-      this.#dropped.focus++
-      return { admitted: false, reason: 'stale_focus' }
-    }
+    const reason = this.#scopeError({
+      policy: event.policy,
+      epoch: event.epoch ?? 0,
+      policyRevision: event.policyRevision ?? 0,
+      focus: event.focus,
+    }, policy)
+    if (reason) return { admitted: false, reason }
     if (!Number.isInteger(event.seq) || event.seq < this.#latestSeq) {
       this.#dropped.late++
       return { admitted: false, reason: 'late_report' }
@@ -730,6 +778,9 @@ export class ScreenEventBuffer {
     this.prune(now)
     this.#latestSeq = Math.max(this.#latestSeq, event.seq)
     this.#latestTs = Math.max(this.#latestTs, ts)
+    this.#unchangedCount = 0
+    this.#unchangedSinceTs = null
+    this.#lastChangeTs = ts
     if (event.focus != null) this.#focus = event.focus
     if (event.action === 'geometry_changed') this.#geometryChanged = true
 
@@ -821,6 +872,13 @@ export class ScreenEventBuffer {
       closedPopups: Object.freeze(blocked ? [] : [...this.#closedPopups.values()].map((p) => Object.freeze({ ...p }))),
       recentEvents: Object.freeze(events),
       dropped: Object.freeze({ ...this.#dropped }),
+      temporal: Object.freeze({
+        unchangedCount: this.#unchangedCount,
+        unchangedSinceTs: this.#unchangedSinceTs,
+        lastChangeTs: this.#lastChangeTs,
+        elapsedSinceChangeMs:
+          this.#unchangedSinceTs != null ? Math.max(0, now - this.#unchangedSinceTs) : 0,
+      }),
     })
   }
 }
@@ -828,7 +886,7 @@ export class ScreenEventBuffer {
 export function assessPlanningEvidence(
   context,
   request = {},
-  { now = Date.now(), maxStaleMs = 5_000, minConfidence = 0.65 } = {},
+  { now = Date.now(), maxStaleMs = 5_000, minConfidence = 0.65, stallAfterMs = null } = {},
 ) {
   const reasons = []
   if (context?.policyBlocked || isPolicyBlocked(request.policy)) {
@@ -880,6 +938,13 @@ export function assessPlanningEvidence(
     if (latest?.action === 'geometry_changed') reasons.push('geometry_changed')
     if (latest?.action === 'policy_changed') reasons.push('policy_changed')
     if (latest?.kind === 'scroll' && latest.detail?.oscillating) reasons.push('scroll_stalled')
+    if (
+      Number.isFinite(stallAfterMs) &&
+      stallAfterMs > 0 &&
+      (context.temporal?.elapsedSinceChangeMs ?? 0) >= stallAfterMs
+    ) {
+      reasons.push('ui_stalled')
+    }
     if (latest?.requiresFreshFrame) reasons.push('insufficient_evidence')
     if (latest && latest.confidence < minConfidence) reasons.push('low_confidence')
 
@@ -918,6 +983,12 @@ export function observerPromptContext(context, { maxItems = 8 } = {}) {
     policyRevision: context.policyRevision,
     focus: context.focus,
     latestSeq: context.latestSeq,
+    ...(context.temporal?.unchangedCount > 0
+      ? {
+          unchangedCount: context.temporal.unchangedCount,
+          elapsedSinceChangeMs: context.temporal.elapsedSinceChangeMs,
+        }
+      : {}),
     activePopups: context.activePopups.map((p) => ({ id: p.id, role: p.role, label: p.label, seq: p.seq })),
     events: context.recentEvents.slice(-Math.max(1, maxItems)).map((e) => ({
       seq: e.seq,

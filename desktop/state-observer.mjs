@@ -327,7 +327,13 @@ export class StateObserver {
       }
     }
 
-    const ts = Number.isFinite(sanitized.ts) ? sanitized.ts : this.now()
+    const now = this.now()
+    const ts = sanitized.ts ?? now
+    // Reject invalid samples before they can replace the comparison baseline.
+    if (!Number.isFinite(ts) || ts > now || now - ts > this.maxAgeMs || (this.#previous && ts < this.#previous.ts)) {
+      this.#buffer.recordDrop('stale')
+      return { admitted: false, dropped: true, reason: 'expired', context: this.getContext() }
+    }
     const seq = ++this.#seq
     const epoch = this.#epoch
     const policyRevision = this.#policyRevision
@@ -341,7 +347,8 @@ export class StateObserver {
       this.#geometry && geometry && (this.#geometry.width !== geometry.width || this.#geometry.height !== geometry.height),
     )
 
-    const previousSnapshot = this.#previous
+    // An observation gap longer than the retention window starts a new baseline.
+    const previousSnapshot = this.#previous && ts - this.#previous.ts <= this.maxAgeMs ? this.#previous : null
     if (focusChanged) {
       this.#abortInFlight('focus_changed')
       this.#frameDelta.reset()
@@ -389,6 +396,7 @@ export class StateObserver {
       taskState: sanitized.taskState,
       scroll: sanitized.scroll,
       source: sanitized.source,
+      frameKey: sanitized.frameKey,
     }
 
     const extracted = extractScreenEvents(previousSnapshot, currentSnapshot, {
@@ -396,15 +404,31 @@ export class StateObserver {
       minConfidence: this.minConfidence,
     })
 
-    // Advance baseline immediately so concurrent newer observations always diff against latest state.
+    // An unchanged observation has no event to admit. Commit its sequence
+    // before returning so a late report cannot supersede a newer quiet frame.
+    if (extracted.unchanged) {
+      const tick = this.#buffer.recordUnchanged({ seq, ts, focus, epoch, policyRevision })
+      if (!tick.recorded) return { admitted: false, dropped: true, reason: tick.reason, seq, context: this.getContext() }
+    }
+
+    // Commit deterministic changes together with the comparison baseline.
+    // A duplicate frame may arrive while optional refinement is still pending.
+    const events = extracted.events
+    const admittedEvents = []
+    const admit = (event) => {
+      const result = this.#buffer.admit(event, { now: this.now(), policy: this.#policy, geometry })
+      if (result.admitted) admittedEvents.push(result.event)
+    }
+    for (const event of events) admit(event)
     this.#previous = currentSnapshot
     this.#stats.observations++
 
-    let events = extracted.events
     let usedLocalModel = false
 
     // Optional local small-model refinement. Guarded by runController + sequence monotonicity.
-    if (this.localModel && !extracted.suppressed && !extracted.unchanged && !extracted.discontinuity) {
+    // A host providing only an opaque comparison key has no content to refine.
+    if (this.localModel && sanitized.frameKey == null &&
+        !extracted.suppressed && !extracted.unchanged && !extracted.discontinuity) {
       const runSignal = this.#runController.signal
       const combined = signal ? AbortSignal.any([signal, runSignal]) : runSignal
       this.#stats.localModelCalls++
@@ -437,8 +461,7 @@ export class StateObserver {
         }
         if (refined) {
           usedLocalModel = true
-          events = [
-            ...events,
+          admit(
             Object.freeze({
               seq,
               ts,
@@ -457,7 +480,7 @@ export class StateObserver {
               advisoryOnly: true,
               authorizesAction: false,
             }),
-          ]
+          )
         }
       } catch {
         this.#stats.localModelFallbacks++
@@ -476,12 +499,6 @@ export class StateObserver {
           this.#buffer.recordError('local_model_failed')
         }
       }
-    }
-
-    const admittedEvents = []
-    for (const evt of events) {
-      const res = this.#buffer.admit(evt, { now: this.now(), policy: this.#policy, geometry })
-      if (res.admitted) admittedEvents.push(res.event)
     }
 
     // Store bounded frame reference (never raw pixels in context; opaque ref stays inside ring buffer).
@@ -525,6 +542,7 @@ export class StateObserver {
       now,
       maxStaleMs: request.maxStaleMs ?? Math.min(5_000, this.maxAgeMs),
       minConfidence: request.minConfidence ?? this.minConfidence,
+      stallAfterMs: request.stallAfterMs,
     })
 
     if (assessment.blocked) {
