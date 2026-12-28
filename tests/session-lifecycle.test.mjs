@@ -39,6 +39,7 @@ for (const [goal, text] of [
   ['把这个文档保存一下', '已完成'],
   ['请把表格的标题改成八月报表', '已完成'],
   ['Could you save this file?', 'Done'],
+  ['Could you delete this file?', '已完成'],
   ['Type "Ready?"', 'Typed it.'],
   ['请点击“继续？”', '已点击'],
   ['Haz clic en Guardar', 'Listo'],
@@ -229,4 +230,33 @@ test('preview mode never turns a model receipt into a successful memory', async 
   assert.equal(session.state.progress.receipt.verification, 'preview')
   assert.equal(summarizeStateForSpeech(session.state, { lang: 'en' }), 'Preview complete.')
   assert.deepEqual(session.memory, [])
+})
+
+test('a literal button label stays an answer in desktop and preview modes', async () => {
+  for (const [dryRun, goal] of [
+    [false, 'What does the button say?'], [true, 'What does the button say?'],
+    [false, '这个按钮上写着什么？'], [true, '¿Qué dice el botón?'], [false, 'O que diz o botão?'],
+  ]) {
+    const session = create({ plan: async () => response({ name: 'done', text: '已完成' }) })
+    session.config.dryRun = dryRun
+    await session.submit(goal)
+    assert.equal(session.state.text, '已完成')
+    assert.equal(session.state.fromModel, true)
+    assert.equal(session.state.progress.receipt.mode, 'answer')
+    assert.equal(session.state.progress.receipt.answerText, '已完成')
+    assert.notEqual(session.state.progress.receipt.verification, 'verified')
+  }
+})
+
+test('a polite request is not a label even when the verb is unfamiliar', async () => {
+  for (const [dryRun, goal] of [
+    [true, 'Could you delete this file?'], [true, 'Can you archive it?'], [false, 'Can you archive it?'],
+  ]) {
+    const session = create({ plan: async () => response({ name: 'done', text: '已完成' }) })
+    session.config.dryRun = dryRun
+    await session.submit(goal)
+    assert.match(session.state.text, dryRun ? /未执行真实输入/ : /未执行操作/)
+    assert.equal(session.state.answer, undefined)
+    assert.ok(!session.memory.some(entry => entry.result === '已完成'))
+  }
 })

@@ -7,8 +7,8 @@ import { createOneShotGuide } from '../../../desktop/one-shot-guide.mjs'
 import { mountOneShotGuide } from '../../../ui/one-shot-guide.mjs'
 import { createGuideFixture, createMockDocument } from './scenarios.mjs'
 
-const renderer = readFileSync(new URL('../../../ui/app.mjs', import.meta.url), 'utf8')
-const host = readFileSync(new URL('../../../desktop/main.mjs', import.meta.url), 'utf8')
+const renderer = readFileSync(new URL('../../../ui/app.mjs', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+const host = readFileSync(new URL('../../../desktop/main.mjs', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
 function between(src, start, end) {
   const from = src.indexOf(start)
   const to = src.indexOf(end, from + start.length)

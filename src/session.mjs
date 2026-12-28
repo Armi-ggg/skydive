@@ -346,15 +346,25 @@ function repeatedInput(history, a, currentFocus = null, pending = null, frameCha
   return true
 }
 
+// A generic question can also ask us to act. Only explicit requests to
+// read a label may return a standalone receipt word as quoted content.
+function asksForLabel(goal) {
+  const q = goal.trim().replace(/[?？]$/, '').trim()
+  return /^what does (?:the |this |that )?(?:button|label|message|title|banner|dialog|text) (?:say|read|show)$/i.test(q) ||
+    /^what(?: is|['’]s) (?:the )?(?:button (?:text|label)|text on (?:the |this |that )?button)$/i.test(q) ||
+    /^(?:这[个条]?|那[个条]?|当前的?)?(?:按钮|标签|提示|标题|消息|弹窗)(?:上面?|里|中|的文字|的文本)?(?:写[着了]?|显示[着的]?|是)(?:的)?什么$/.test(q) ||
+    /^(?:¿?qué dice el botón|o que diz o botão)$/i.test(q)
+}
+
 // A model can end planning without touching the desktop. A receipt alone
 // is not evidence of an edit. Keep questions, limitations and guides usable.
 function claimedAction(goal, answer) {
   const request = goal.trim().replace(/^(?:please |请帮我|请|帮我|麻烦你|por favor[ ,]+)\s*/i, '')
   const result = answer.trim().replace(/^(?:i(?:'ve| have)? |我)/i, '')
   const command =
-    /^(?:click|press|type|drag|select|open|save|enter|change|choose|toggle|turn on|turn off|haz clic|pulsa|guarda|abre|cambia|selecciona|clique|pressione|salve|abra|altere|selecione)\b/i.test(request) ||
+    /^(?:click|press|type|drag|select|open|delete|save|enter|change|choose|toggle|turn on|turn off|haz clic|pulsa|guarda|abre|cambia|selecciona|clique|pressione|salve|abra|altere|selecione)\b/i.test(request) ||
     /^(?:点击|点一下|双击|选择|选中|选(?=[一二两三四五六七八九十0-9])|输入|按下|打开|关闭|拖动|改成|换成|保存|把|将)/.test(request)
-  const politeRequest = /^(?:can|could|would) you (?:please )?(?:click|press|type|drag|select|open|save|enter|change|choose|toggle|turn on|turn off)\b/i.test(request)
+  const politeRequest = /^(?:can|could|would) you (?:please )?(?:click|press|type|drag|select|open|delete|save|enter|change|choose|toggle|turn on|turn off)\b/i.test(request)
   if (!command && !politeRequest) return false
   // Punctuation inside a quoted label, message or URL belongs to the input.
   if (!politeRequest && /[?？]$/.test(request)) return false
@@ -3173,9 +3183,13 @@ export class Session {
     }
     const cleanDone = scrubAxText(a.text, task)
     const goalVerified = Boolean(task.turn && task.verifiedTurn === task.turn)
+    // A literal answer can itself be a receipt word (e.g. a button labeled
+    // “Done”). Keep it verbatim, including on the preview and overlay paths.
+    const plain = isPlainReceiptText(cleanDone)
+    const literalAnswer = plain && a[modelText] && !goalVerified && !task.history.length &&
+      !task.revisions && asksForLabel(task.goal)
     const ambiguousReceipt = cfg.desktop && !cfg.guide && !cfg.dryRun && !task.local &&
-      !task.workflow && !task.history.length && !goalVerified &&
-      isPlainReceiptText(cleanDone)
+      !task.workflow && !task.history.length && !goalVerified && plain && !literalAnswer
     const result = ambiguousReceipt ? '未执行操作，结果未核实' : cleanDone
     if (!cfg.dryRun) this.remember(task, result)
     let canSaveWorkflow = false
@@ -3228,9 +3242,10 @@ export class Session {
       const previewed = task.history.filter((step) => !visibleOnly.has(step.name)).map(describe)
       const message = previewed.length && !a.controlPreview
         ? '预演完成（未执行真实输入）：' + previewed.join(' → ')
-        : isPlainReceiptText(cleanDone) ? '预演完成（未执行真实输入）' : cleanDone
+        : plain && !literalAnswer ? '预演完成（未执行真实输入）' : cleanDone
       this.update('done', message, {
         dryRun: true, executed: false, previewed,
+        ...(literalAnswer ? { answer: cleanDone } : {}),
         ...(a[modelText] && message === cleanDone ? { fromModel: true } : {}),
       })
     } else {
@@ -3241,6 +3256,7 @@ export class Session {
       this.update('done', result, {
         ...(goalVerified ? { verified: true } : {}),
         ...(ambiguousReceipt ? { unverified: true } : {}),
+        ...(literalAnswer ? { answer: cleanDone } : {}),
         ...(a[modelText] && !ambiguousReceipt ? { fromModel: true } : {}),
         ...(canSaveWorkflow ? { canSaveWorkflow: true } : {}),
         ...(suggest ? { suggestWorkflow: true } : {}),
