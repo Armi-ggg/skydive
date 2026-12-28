@@ -1146,6 +1146,10 @@ export function normalizeCalendarDraft(input = {}, { now = new Date(), defaultTz
   // A range with one clock ends at the same local time on its stated last day.
   let endTime = input.endTime ?? (resolvedStart && dpEnd && endDate !== startDate ? startTime : null)
   let resolvedEnd = null
+  let endDstAlternatives = []
+  let endDstDisambiguation = input.endDstDisambiguation === 'later' || input.endDstDisambiguation === 'earlier'
+    ? input.endDstDisambiguation
+    : dstDisambiguation
   if (endTime == null && resolvedStart && dpEnd) {
     const duration = Number.isFinite(Number(input.durationMinutes)) && Number(input.durationMinutes) > 0
       ? Number(input.durationMinutes)
@@ -1154,6 +1158,10 @@ export function normalizeCalendarDraft(input = {}, { now = new Date(), defaultTz
     endDate = computed.endDate
     endTime = computed.endTime
     resolvedEnd = computed.end
+    // A duration picks a specific instant, even if the resulting wall time occurs twice.
+    // Keep its offset choice when the preview later normalizes the displayed fields.
+    endDstAlternatives = zonedWallTimeToUtc(resolvedEnd.wallParts, timeZone).alternatives
+    endDstDisambiguation = endDstAlternatives.find(alt => alt.offsetMinutes === resolvedEnd.offsetMinutes)?.choice ?? endDstDisambiguation
     if (computed.dstShiftMinutes) {
       warnings.push({
         code: 'dst-transition-crossed',
@@ -1165,7 +1173,8 @@ export function normalizeCalendarDraft(input = {}, { now = new Date(), defaultTz
     if (!tpEnd) {
       errors.push({ code: 'INVALID_END', message: 'Invalid event end date or time' })
     } else {
-      resolvedEnd = zonedWallTimeToUtc({ ...dpEnd, ...tpEnd }, timeZone, { disambiguation: dstDisambiguation })
+      resolvedEnd = zonedWallTimeToUtc({ ...dpEnd, ...tpEnd }, timeZone, { disambiguation: endDstDisambiguation })
+      endDstAlternatives = resolvedEnd.alternatives
       if (resolvedEnd.dstStatus === 'gap') {
         endDate = formatDateParts(resolvedEnd.wallParts)
         endTime = formatTimeParts(resolvedEnd.wallParts)
@@ -1184,6 +1193,14 @@ export function normalizeCalendarDraft(input = {}, { now = new Date(), defaultTz
         })
       }
     }
+  }
+
+  if (endDstAlternatives.length > 1) {
+    warnings.push({
+      code: 'dst-ambiguous',
+      message: `End time ${endTime} occurs twice in ${timeZone} (DST fall-back); choose earlier or later offset`,
+      choices: endDstAlternatives,
+    })
   }
 
   const crossesDay = endDate !== finalStartDate
@@ -1209,6 +1226,8 @@ export function normalizeCalendarDraft(input = {}, { now = new Date(), defaultTz
     dstDisambiguation,
     dstStatus,
     dstAlternatives,
+    ...(endDstAlternatives.length || (!tzValid && input.endDstDisambiguation === endDstDisambiguation)
+      ? { endDstDisambiguation, endDstAlternatives } : {}),
     location,
     notes,
     url,
