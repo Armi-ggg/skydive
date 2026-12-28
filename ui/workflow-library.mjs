@@ -1,7 +1,8 @@
 import { workflowRevision } from '../src/workflows.mjs'
 
 function searchable(value) {
-  return String(value ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+  // Strip accents on Latin letters only. Other scripts use marks for vowels.
+  return String(value ?? '').normalize('NFD').replace(/(\p{Script=Latin})\p{M}+/gu, '$1').toLowerCase()
 }
 
 export function workflowResults(items, { query = '', filter = '', order = '', locale = 'en' } = {}) {
