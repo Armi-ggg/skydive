@@ -355,7 +355,9 @@ function claimedAction(goal, answer) {
     /^(?:click|press|type|drag|select|open|save|enter|change|choose|toggle|turn on|turn off|haz clic|pulsa|guarda|abre|cambia|selecciona|clique|pressione|salve|abra|altere|selecione)\b/i.test(request) ||
     /^(?:点击|点一下|双击|选择|选中|选(?=[一二两三四五六七八九十0-9])|输入|按下|打开|关闭|拖动|改成|换成|保存|把|将)/.test(request)
   const politeRequest = /^(?:can|could|would) you (?:please )?(?:click|press|type|drag|select|open|save|enter|change|choose|toggle|turn on|turn off)\b/i.test(request)
-  if ((!command && !politeRequest) || (/[?？]/.test(request) && !politeRequest)) return false
+  if (!command && !politeRequest) return false
+  // Punctuation inside a quoted label, message or URL belongs to the input.
+  if (!politeRequest && /[?？]$/.test(request)) return false
   return (isPlainReceiptText(result) && !/^ok[.!]?$/i.test(result)) ||
     /^(?:completed|success(?:ful(?:ly)?)?|clicked|pressed|typed|entered|dragged|selected|opened|saved|changed|turned|toggled|guardado|salvo|alterado|modificado)\b/i.test(result) ||
     /^(?:已(?:经)?(?:点击|按下|输入|选|打开|关闭|保存|修改|更改|切换|拖动)|完成了|选好了)/.test(result) ||
@@ -3174,7 +3176,8 @@ export class Session {
     const ambiguousReceipt = cfg.desktop && !cfg.guide && !cfg.dryRun && !task.local &&
       !task.workflow && !task.history.length && !goalVerified &&
       isPlainReceiptText(cleanDone)
-    if (!cfg.dryRun) this.remember(task, ambiguousReceipt ? '未执行操作，结果未核实' : cleanDone)
+    const result = ambiguousReceipt ? '未执行操作，结果未核实' : cleanDone
+    if (!cfg.dryRun) this.remember(task, result)
     let canSaveWorkflow = false
     if (!task.workflow && !task.attachment && task.recordedSteps?.length) {
       const focusNow = cfg.desktop && !cfg.guide ? this.host.focusToken?.() : undefined
@@ -3225,7 +3228,7 @@ export class Session {
       const previewed = task.history.filter((step) => !visibleOnly.has(step.name)).map(describe)
       const message = previewed.length && !a.controlPreview
         ? '预演完成（未执行真实输入）：' + previewed.join(' → ')
-        : cleanDone
+        : isPlainReceiptText(cleanDone) ? '预演完成（未执行真实输入）' : cleanDone
       this.update('done', message, {
         dryRun: true, executed: false, previewed,
         ...(a[modelText] && message === cleanDone ? { fromModel: true } : {}),
@@ -3235,10 +3238,10 @@ export class Session {
         !task.revisions && !task.live && !task.flow && !task.external && !cfg.guide &&
         (!cfg.desktop || (task.recordingApp && task.recordingApp === this.lastCompletedTask.appHint)) &&
         suggestWorkflow(this.workflowPatterns, this.lastCompletedTask)
-      this.update('done', cleanDone, {
+      this.update('done', result, {
         ...(goalVerified ? { verified: true } : {}),
         ...(ambiguousReceipt ? { unverified: true } : {}),
-        ...(a[modelText] ? { fromModel: true } : {}),
+        ...(a[modelText] && !ambiguousReceipt ? { fromModel: true } : {}),
         ...(canSaveWorkflow ? { canSaveWorkflow: true } : {}),
         ...(suggest ? { suggestWorkflow: true } : {}),
       })

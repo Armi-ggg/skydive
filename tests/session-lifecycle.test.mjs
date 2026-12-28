@@ -39,6 +39,8 @@ for (const [goal, text] of [
   ['把这个文档保存一下', '已完成'],
   ['请把表格的标题改成八月报表', '已完成'],
   ['Could you save this file?', 'Done'],
+  ['Type "Ready?"', 'Typed it.'],
+  ['请点击“继续？”', '已点击'],
   ['Haz clic en Guardar', 'Listo'],
   ['Clique em Salvar', 'Concluído'],
 ]) {
@@ -101,6 +103,8 @@ test('a verified existing state needs no input and cannot verify a later task', 
   await session.submit('Open settings?')
   assert.equal(session.state.progress.receipt.verification, 'unverified')
   assert.match(session.memory.at(-1).result, /未核实/)
+  assert.equal(session.state.text, session.memory.at(-1).result)
+  assert.equal(session.state.progress.receipt.mode, 'receipt')
   assert.equal(normalizeProgressState(session.state, { locale: 'en' }).receipt.shortText, 'No action verified')
   assert.equal(summarizeStateForSpeech(session.state, {lang: 'en'}), 'Check the result.')
 })
@@ -221,6 +225,7 @@ test('preview mode never turns a model receipt into a successful memory', async 
   })
   session.config.dryRun = true
   await session.submit('Click Save')
+  assert.match(session.state.text, /未执行真实输入/)
   assert.equal(session.state.progress.receipt.verification, 'preview')
   assert.equal(summarizeStateForSpeech(session.state, { lang: 'en' }), 'Preview complete.')
   assert.deepEqual(session.memory, [])

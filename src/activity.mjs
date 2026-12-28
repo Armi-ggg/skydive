@@ -86,6 +86,7 @@ const PLAIN_RECEIPTS = new Set([
   '已完成',
   '完成',
   '已执行',
+  '未执行操作结果未核实',
   '好了',
   '好的',
   'done',
