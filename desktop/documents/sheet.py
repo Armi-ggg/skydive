@@ -625,11 +625,19 @@ def _read_csv_file(path: Path, requested_encoding: str | None = None) -> tuple[l
   delimiter = '\t' if path.suffix.lower() == '.tsv' else ','
   sample = text[:4096]
   if path.suffix.lower() != '.tsv' and sample.strip():
-    try:
-      sniffed = csv.Sniffer().sniff(sample, delimiters=',;\t|')
-      delimiter = sniffed.delimiter
-    except csv.Error:
-      delimiter = ','
+    samples = [sample]
+    if len(text) > len(sample) and text[len(sample)] not in '\r\n':
+      # A partial final line can make otherwise consistent delimiter counts disagree.
+      line_end = max(sample.rfind('\r'), sample.rfind('\n')) + 1
+      if 0 < line_end < len(sample):
+        samples.append(sample[:line_end])
+    sniffer = csv.Sniffer()
+    for candidate in samples:
+      try:
+        delimiter = sniffer.sniff(candidate, delimiters=',;\t|').delimiter
+        break
+      except csv.Error:
+        continue
 
   try:
     rows = list(csv.reader(io.StringIO(text, newline=''), delimiter=delimiter))
