@@ -1877,10 +1877,16 @@ const host = {
       return actions
     }
     let frame = feedback
-    if (!frame && control && task.config.stateObserver && stateObserver && task.rounds > 1) {
-      const evidence = await stateObserver.requestEvidenceForPlan(
+    const observer = control && task.config.stateObserver && stateObserver
+    const observerFocus = observer && focusToken()
+    const observerRevision = observer && privacyGate.getRevision()
+    if (observer && task.rounds === 1) observer.stop('new_task')
+    if (!frame && observer && task.rounds > 1) {
+      const evidence = await observer.requestEvidenceForPlan(
         {
-          expectedFocus: focusToken(),
+          expectedFocus: observerFocus,
+          expectedPolicyRevision: observerRevision,
+          stallAfterMs: task.config.observerStallAfterMs,
           highRisk: Boolean(task.requiresApproval),
           requiresVisualGrounding: Boolean(!task.axContext && !task.controls),
           permission: 'original',
@@ -1896,13 +1902,29 @@ const host = {
       )
       signal.throwIfAborted()
       if (evidence.mode === 'blocked') throw Error('当前窗口受隐私策略限制，已暂停观察')
-      task.observerContext = evidence.promptContext
       if (evidence.mode === 'full_frame') frame = evidence.fullFrame?.frame
     }
     frame ??= await observeFrame(task, signal, task.config.speed === 'fast' && !task.config.localOcr)
     timing('capture', started)
     signal.throwIfAborted()
     if (control) guardOutboundPayload({ gate: privacyGate, frame })
+    if (observer) {
+      if (observerFocus == null || observerFocus !== focusToken() || observerRevision !== privacyGate.getRevision()) {
+        observer.stop('scope_changed')
+      } else {
+        // Compare only the already-authorized image. Never send a fingerprint,
+        // foreground token or prior screenshot to the planner as timing evidence.
+        const sample = await observer.observe({
+          source: 'frame', focus: observerFocus, policyRevision: observerRevision, frameKey: digest(frame),
+        }, { signal })
+        signal.throwIfAborted()
+        if (sample.suppressed) throw Error('当前窗口受隐私策略限制，已暂停观察')
+        const { unchangedCount, elapsedSinceChangeMs } = sample.context.temporal
+        if (sample.admitted && unchangedCount > 0) {
+          task.observerContext = { advisoryOnly: true, authorizesAction: false, unchangedCount, elapsedSinceChangeMs }
+        }
+      }
+    }
     task.watchFrame(frame, task.config.speed === 'fast' && !task.config.localOcr)
     const index = task.history.length
     if (task.verifySelection) {
@@ -3997,6 +4019,7 @@ async function configure(options, notify = true) {
       autoResumeOnYield: Boolean(options?.autoResumeOnYield),
       effort: typeof options?.effort === 'string' ? options.effort : requestedEffort || 'auto',
       stateObserver: Boolean(options?.stateObserver),
+      observerStallAfterMs: Number.isFinite(options?.observerStallAfterMs) ? options.observerStallAfterMs : null,
       observerLocalProvider: typeof options?.observerLocalProvider === 'string' ? options.observerLocalProvider : '',
       observerLocalModel: typeof options?.observerLocalModel === 'string' ? options.observerLocalModel : '',
       experimentalAlignmentMode:
