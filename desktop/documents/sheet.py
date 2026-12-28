@@ -566,6 +566,19 @@ def _decode_cp1252(raw: bytes) -> str | None:
     return None
 
 
+def _matches_csv_sample(text: str, delimiter: str, sample_end: int) -> bool:
+  # A physical newline can be inside a quoted field. Check complete records through the cutoff.
+  stream = io.StringIO(text, newline='')
+  rows = csv.reader(stream, delimiter=delimiter, strict=True)
+  width = len(next(rows, []))
+  for row in rows:
+    if width < 2 or len(row) != width:
+      return False
+    if stream.tell() >= sample_end:
+      return True
+  return False
+
+
 def _read_csv_file(path: Path, requested_encoding: str | None = None) -> tuple[list[list[str]], str, str, list[str]]:
   raw = path.read_bytes()
   warnings: list[str] = []
@@ -634,7 +647,10 @@ def _read_csv_file(path: Path, requested_encoding: str | None = None) -> tuple[l
     sniffer = csv.Sniffer()
     for candidate in samples:
       try:
-        delimiter = sniffer.sniff(candidate, delimiters=',;\t|').delimiter
+        detected = sniffer.sniff(candidate, delimiters=',;\t|').delimiter
+        if candidate != sample and detected != ',' and not _matches_csv_sample(text, detected, len(sample)):
+          continue
+        delimiter = detected
         break
       except csv.Error:
         continue

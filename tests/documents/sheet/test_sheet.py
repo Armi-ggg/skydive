@@ -944,6 +944,25 @@ class SheetToolTests(unittest.TestCase):
             ])
           self.assertEqual(src.read_bytes(), original)
 
+  def test_csv_delimiter_retry_keeps_commas_across_quoted_newlines(self):
+    note = 'one; two\n' + 'x' * 4100
+    with tempfile.TemporaryDirectory() as tmp:
+      src, out = Path(tmp) / 'data.csv', Path(tmp) / 'sorted.csv'
+      # The semicolon in the tag makes the wrong delimiter look consistent by column count alone.
+      src.write_bytes(f'Notes; details,Tag\n"{note}",red;blue\nshort,green\n'.encode('utf-8'))
+      preview = sheet.run('inspect', [src], None, {})['preview']
+      self.assertEqual(preview['headers'], ['Notes; details', 'Tag'])
+      sheet.run('sort', [src], out, {'column': 'Tag'})
+      with out.open(encoding='utf-8', newline='') as handle:
+        self.assertEqual(list(csv.reader(handle)), [['Notes; details', 'Tag'], ['short', 'green'], [note, 'red;blue']])
+
+  def test_csv_delimiter_retry_does_not_split_a_single_column_header(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      src = Path(tmp) / 'data.csv'
+      src.write_text('Text; optional\n' + 'x' * 4100 + '\n', encoding='utf-8')
+      preview = sheet.run('inspect', [src], None, {})['preview']
+      self.assertEqual(preview['headers'], ['Text; optional'])
+
   def test_decimal_comma_is_decided_per_column(self):
     with tempfile.TemporaryDirectory() as tmp:
       tmp_dir = Path(tmp)
