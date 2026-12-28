@@ -25,3 +25,26 @@ test('只读问题可以在没有输入动作时回答', async () => {
   assert.equal(session.state.phase, 'done')
   assert.match(session.state.text, /七月报表/)
 })
+
+for (const [goal, text] of [
+  ['点击保存按钮', '已完成'],
+  ['把这个文档保存一下', '已完成'],
+  ['请把表格的标题改成八月报表', '已完成'],
+  ['Could you save this file?', 'Done'],
+  ['Haz clic en Guardar', 'Listo'],
+  ['Clique em Salvar', 'Concluído'],
+]) {
+  test('reject an unsupported completion and keep it out of memory · ' + goal, async () => {
+    const session = create({
+      async plan(task) {
+        await task.observeAfterInput(async () => 'sheet', String)
+        return response({ name: 'done', text })
+      },
+      perform() { assert.fail('unexpected dispatch') },
+    })
+    await session.submit(goal)
+    assert.equal(session.state.phase, 'error')
+    assert.match(session.state.text, /尚未执行操作/)
+    assert.deepEqual(session.memory, [])
+  })
+}

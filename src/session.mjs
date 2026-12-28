@@ -40,7 +40,7 @@ import {
 import { containsSecretOrSensitive, isSameFocusOwner, suggestWorkflow } from './workflows.mjs'
 import { PlanningTurn, StalePlan, untilAbort } from './planning-turn.mjs'
 import { changeIntent, explain, localReply, progressOf, questionKind, requestClauses } from './paused-questions.mjs'
-import { Activity, TaskBudget } from './activity.mjs'
+import { Activity, TaskBudget, isPlainReceiptText } from './activity.mjs'
 import { createTaskProgress, planStableBatch } from './task-progress.mjs'
 import { browserAddress, quickPlan, withdrawnAddress } from './fast.mjs'
 import { formatFollowUpRevision, validateFollowUpDecision } from './follow-up.mjs'
@@ -358,26 +358,20 @@ function repeatedInput(history, a, currentFocus = null, pending = null, frameCha
   return true
 }
 
-// An answer, a limitation or a guide annotation can be useful with zero
-// inputs. Only reject affirmative claims about explicit manipulation requests.
+// A model can end planning without touching the desktop. A receipt alone
+// is not evidence of an edit. Keep questions, limitations and guides usable.
 function claimedAction(goal, answer) {
-  if (/[?？]/.test(goal)) return false
-  const request = goal.replace(/^(?:please |请帮我|请|帮我|麻烦你)\s*/i, '')
-  const imperative =
-    /^(click|press|type|drag|select|open|save|enter|change|choose|toggle|turn on|turn off)\b/i.test(
-      request,
-    ) ||
-    /^(点击|点一下|双击|选择|选中|选(?=[一二两三四五六七八九十0-9])|输入|按下|打开|关闭|拖动|改成|换成|保存)/.test(
-      request,
-    )
-  if (!imperative) return false
+  const request = goal.trim().replace(/^(?:please |请帮我|请|帮我|麻烦你|por favor[ ,]+)\s*/i, '')
   const result = answer.trim().replace(/^(?:i(?:'ve| have)? |我)/i, '')
-  return (
-    /^(done|completed|success(?:ful(?:ly)?)?|clicked|pressed|typed|entered|dragged|selected|opened|saved|changed|turned|toggled)\b/i.test(
-      result,
-    ) ||
-    /^(已(?:经)?(?:完成|点击|按下|输入|选|打开|关闭|保存|修改|更改|切换|拖动)|完成了|选好了)/.test(result)
-  )
+  const command =
+    /^(?:click|press|type|drag|select|open|save|enter|change|choose|toggle|turn on|turn off|haz clic|pulsa|guarda|abre|cambia|selecciona|clique|pressione|salve|abra|altere|selecione)\b/i.test(request) ||
+    /^(?:点击|点一下|双击|选择|选中|选(?=[一二两三四五六七八九十0-9])|输入|按下|打开|关闭|拖动|改成|换成|保存|把|将)/.test(request)
+  const politeRequest = /^(?:can|could|would) you (?:please )?(?:click|press|type|drag|select|open|save|enter|change|choose|toggle|turn on|turn off)\b/i.test(request)
+  if ((!command && !politeRequest) || (/[?？]/.test(request) && !politeRequest)) return false
+  return (isPlainReceiptText(result) && !/^ok[.!]?$/i.test(result)) ||
+    /^(?:completed|success(?:ful(?:ly)?)?|clicked|pressed|typed|entered|dragged|selected|opened|saved|changed|turned|toggled|guardado|salvo|alterado|modificado)\b/i.test(result) ||
+    /^(?:已(?:经)?(?:点击|按下|输入|选|打开|关闭|保存|修改|更改|切换|拖动)|完成了|选好了)/.test(result) ||
+    /^(?:done\b|已(?:经)?完成)/i.test(result)
 }
 
 // The display label for every stroke is the same. Compare its actual path,
@@ -387,6 +381,7 @@ const repeatKey = (a) => a.name === 'draw' ? JSON.stringify(a.points) : describe
 function checkModelStep(task, a, config) {
   if (a.name === 'done') {
     const acted = task.history.some(isInput)
+    if (task.turn && task.verifiedTurn === task.turn) return
     if (acted && !task.recoveredVerified &&
         (task.before == null || task.frame == null || task.before === task.frame))
       throw Error('未观察到界面变化，无法确认操作结果，请检查屏幕')
@@ -394,6 +389,7 @@ function checkModelStep(task, a, config) {
       config.desktop &&
       !config.guide &&
       !acted &&
+      !config.dryRun &&
       (claimedAction(task.goal, a.text) || task.revisions?.some((goal) => claimedAction(goal, a.text)))
     )
       throw Error('尚未执行操作，无法确认结果，请检查屏幕')
@@ -629,6 +625,7 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
   const turn = task.turn
   task.evidence = undefined
   function discardObservation() {
+    task.verifiedTurn = null
     task.axContext?.invalidate()
     task.axContext = null
   }
@@ -706,14 +703,14 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
     unchanged: (hash) => before != null && hash === before,
     onGoalVerified: () => {
       signal.throwIfAborted()
-      task.verifiedTurn = turn
+      if (task.turn === turn) task.verifiedTurn = turn
     },
     canVerifyGoal: () => before != null && frame != null && frame !== before,
     assertNextStep: (next) =>
       checkModelStep({ goal, revisions, history, before, frame, voice, flow: task.flow, focus: task.focus }, next, config),
     observe: ({ hash }) => {
       signal.throwIfAborted()
-      if (frame != null && frame !== hash) discardObservation()
+      if ((frame != null || task.verifiedTurn) && frame !== hash) discardObservation()
       frame = hash
     },
     // Inspect immediately, retry locally only when a mutation has not yet
@@ -3145,7 +3142,10 @@ export class Session {
           }
         }
         const cleanDone = scrubAxText(a.text, task)
-        this.remember(task, cleanDone)
+        const ambiguousReceipt = cfg.desktop && !cfg.guide && !cfg.dryRun && !task.local &&
+          !task.workflow && !task.history.length && task.verifiedTurn !== task.turn &&
+          isPlainReceiptText(cleanDone)
+        if (!cfg.dryRun) this.remember(task, ambiguousReceipt ? '未执行操作，结果未核实' : cleanDone)
         let canSaveWorkflow = false
         if (!task.workflow && !task.attachment && task.recordedSteps?.length) {
           const focusNow = cfg.desktop && !cfg.guide ? this.host.focusToken?.() : undefined
@@ -3207,6 +3207,7 @@ export class Session {
             (!cfg.desktop || (task.recordingApp && task.recordingApp === this.lastCompletedTask.appHint)) &&
             suggestWorkflow(this.workflowPatterns, this.lastCompletedTask)
           this.update('done', cleanDone, {
+            ...(ambiguousReceipt ? { unverified: true } : {}),
             ...(a[modelText] ? { fromModel: true } : {}),
             ...(canSaveWorkflow ? { canSaveWorkflow: true } : {}),
             ...(suggest ? { suggestWorkflow: true } : {}),

@@ -94,6 +94,10 @@ const PLAIN_RECEIPTS = new Set([
   'finished',
   'hecho',
   'listo',
+  'completado',
+  'feito',
+  'concluído',
+  'pronto',
 ])
 
 const pickLang = (lang) => (['en', 'es', 'pt'].includes(lang) ? lang : 'zh')
@@ -301,8 +305,9 @@ export function classifyReceipt({
     }
 
     const doneLabel = l === 'en' ? 'Done' : l === 'es' ? 'Completado' : l === 'pt' ? 'Concluído' : '已完成'
-    const unverifiedLabel =
-      l === 'en' ? 'Done · unverified' : l === 'es' ? 'Completado · sin verificar' : l === 'pt' ? 'Concluído · não verificado' : '已执行 · 未核实'
+    const unverifiedLabel = !hasActions
+      ? l === 'en' ? 'No action verified' : l === 'es' ? 'Sin acción verificada' : l === 'pt' ? 'Nenhuma ação verificada' : '未执行操作，结果未核实'
+      : l === 'en' ? 'Done · unverified' : l === 'es' ? 'Completado · sin verificar' : l === 'pt' ? 'Concluído · não verificado' : '已执行 · 未核实'
     const previewLabel = l === 'en' ? 'Preview complete' : l === 'es' ? 'Vista previa lista' : l === 'pt' ? 'Prévia concluída' : '预演完成'
     const shortText = isUnverified
       ? unverifiedLabel
