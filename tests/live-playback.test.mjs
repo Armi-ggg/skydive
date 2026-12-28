@@ -665,3 +665,80 @@ for (const clock of [0.05, 0.225]) {
     })
   }
 }
+
+test('live reconnect retires the previous mic, callbacks, screen requests and pending actions', async () => {
+  const audio = new AudioCoordinator()
+  const sent = []
+  const connections = []
+  const cleared = []
+  let captures = 0
+  let stops = 0
+  const session = { config: {}, stop() { stops++; this.task = null } }
+  class Connection {
+    ready = Promise.withResolvers()
+    constructor(settings, handlers) {
+      this.handlers = handlers
+      connections.push(this)
+    }
+    connect() { return this.ready.promise }
+    close() { this.handlers.onClose() }
+    setMicActive(value) { this.mic = value }
+    status() { return { micActive: this.mic } }
+  }
+  const host = {
+    audio, session, selection: null, config: { openaiRealtimeModel: 'mock' }, electron: {},
+    LiveSession: Connection, OpenAiRealtimeSession: Connection, LIVE_INPUT_SAMPLE_RATE: 16000,
+    resolveOpenAiRealtimeApiKey: () => 'fixture', liveOptions: () => ({}),
+    process: { platform: 'linux' }, formatLiveState: (provider, state) => ({ provider, ...state }),
+    send: event => sent.push(event), mark(a) { cleared.push(a.name) }, stopLiveFrameLoop() {},
+    dropReply() { cleared.push('reply') },
+    captureLiveFrame() { captures++ },
+  }
+  const body = mainSource.slice(mainSource.indexOf('function stopLive(reason ='), mainSource.indexOf('function setLiveScreenShare('))
+  const start = new Function(...Object.keys(host), [
+    'let liveRun = 0, sharedLive, openaiRealtime, liveMic',
+    'function activeLive() { return sharedLive || openaiRealtime }',
+    body, 'return startLive',
+  ].join('\n'))(...Object.values(host))
+  const pending = start({ consent: true })
+  const old = connections[0]
+  assert.equal(audio.inputOwner.id, 'shared-live')
+  const staleStop = audio.inputOwner.stop
+  const current = start({ consent: true, provider: 'openai' })
+  const live = connections[1]
+  live.ready.resolve()
+  assert.deepEqual(await current, { provider: 'openai', sampleRate: 16000, micActive: true })
+  session.task = { live: {} }
+  staleStop('superseded')
+  old.handlers.onClose()
+  old.handlers.onFreshFrame()
+  old.handlers.onSelectionFrame()
+  old.ready.resolve()
+  assert.equal(await pending, null)
+  assert.equal(old.mic, undefined)
+  assert.equal(captures, 0)
+  assert.equal(stops, 0)
+  assert.equal(audio.inputOwner.id, 'openai-realtime')
+  live.handlers.onFreshFrame()
+  assert.equal(captures, 1)
+  live.handlers.onClose()
+  live.handlers.onClose()
+  assert.equal(stops, 1)
+  assert.deepEqual(cleared.slice(-3), ['reply', 'clearPreview', 'clearLive'])
+  assert.equal(audio.inputOwner, null)
+  assert.equal(sent.filter(event => event === 'endMic').length, 1)
+
+  const reconnect = start({ consent: true })
+  const shared = connections.at(-1)
+  shared.ready.resolve()
+  await reconnect
+  cleared.length = 0
+  shared.handlers.onClose()
+  assert.deepEqual(cleared, ['reply', 'clearPreview', 'clearLive'])
+  assert.equal(audio.inputOwner, null)
+
+  const failure = start({ consent: true })
+  connections.at(-1).ready.reject(Error('offline'))
+  await assert.rejects(failure, /offline/)
+  assert.equal(audio.inputOwner, null)
+})

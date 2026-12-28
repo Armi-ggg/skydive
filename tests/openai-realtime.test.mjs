@@ -2177,7 +2177,6 @@ test('desktop/main.mjs and tools/stage-app.mjs register OpenAI Realtime and enfo
   const mainSrc = readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8')
   assert.match(stageSrc, /'openai-realtime\.mjs'/)
   assert.match(mainSrc, /resolveOpenAiRealtimeApiKey\(config\)/)
-  assert.match(mainSrc, /id: 'openai-realtime'/)
   assert.match(mainSrc, /createOverlayCaptureGuard/)
   assert.match(mainSrc, /if \(hasInput && task\.config\.mode === 'local'\)/)
   assert.match(mainSrc, /if \(session\.config\.mode === 'local' && !session\.config\.guide\)/)

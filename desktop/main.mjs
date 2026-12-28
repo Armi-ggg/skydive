@@ -3179,10 +3179,11 @@ async function planLiveProposal(task, signal) {
   return [{ name: 'done', text: '已完成实时语音操作' }]
 }
 
-function stopLive(reason = 'closed') {
+function stopLive(reason = 'closed', disconnected = null) {
+  const live = activeLive()
+  if (disconnected && disconnected !== live) return
   liveRun++
   stopLiveFrameLoop()
-  const live = activeLive()
   sharedLive = null
   openaiRealtime = null
   const hadLiveMic = liveMic
@@ -3192,12 +3193,15 @@ function stopLive(reason = 'closed') {
   audio.stopOutput(reason)
   send('liveAudioStop', { reason })
   if (live) {
-    live.close(reason)
+    if (!disconnected) live.close(reason)
+    else dropReply()
     mark({ name: 'clearPreview' })
     mark({ name: 'clearLive' })
   }
   if (session.task?.live) session.stop(undefined, reason)
   if (hadLiveMic) send('endMic')
+  // A provider disconnect already published its terminal state and reason.
+  if (disconnected) return
   send('liveState', {
     provider: null,
     state: 'disconnected',
@@ -3207,6 +3211,37 @@ function stopLive(reason = 'closed') {
     micActive: false,
     paused: null,
   })
+}
+
+
+// The permission request can outlive a stop or a switch of provider. Assign
+// audio only to the connection created by this run, and retire it exactly once.
+async function connectLive(provider, needsMic, create) {
+  stopLive('restarting')
+  const run = liveRun
+  const allowed = !needsMic || process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
+  if (run !== liveRun) return null
+  if (!allowed) throw Error('麦克风权限未开启')
+  const live = create()
+  try {
+    if (needsMic) {
+      audio.claimInput({
+        id: provider === 'openai' ? 'openai-realtime' : 'shared-live',
+        stop: reason => {
+          if (activeLive() === live) stopLive(reason)
+        },
+      })
+    }
+    await live.connect()
+    if (activeLive() !== live) return null
+    liveMic = needsMic
+    live.setMicActive(needsMic)
+    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, ...formatLiveState(provider, live.status()) }
+  } catch (error) {
+    if (activeLive() === live) stopLive('connect_failed')
+    else if (activeLive()) return null
+    throw error
+  }
 }
 
 async function startLive(options = {}) {
@@ -3225,193 +3260,140 @@ async function startLive(options = {}) {
     const voice = options?.voice
       ? normalizeOpenAiRealtimeVoice(options.voice)
       : config.openaiRealtimeVoice
-    stopLive('restarting')
-    const run = liveRun
-    const allowed = process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
-    if (run !== liveRun) return null
-    if (!allowed) throw Error('麦克风权限未开启')
-    audio.claimInput({
-      id: 'openai-realtime',
-      stop: (reason) => stopLive(reason),
+    return connectLive(provider, true, () => {
+      const live = (openaiRealtime = new OpenAiRealtimeSession(
+        {
+          apiKey,
+          model,
+          voice,
+          inputSampleRate: LIVE_INPUT_SAMPLE_RATE,
+          tagFrame: (frame, id) => tagLiveFrame(electron.nativeImage, frame, id),
+        },
+        {
+          onState(status) {
+            if (openaiRealtime === live) send('liveState', formatLiveState('openai', status))
+          },
+          onAudioChunk(chunk) {
+            if (openaiRealtime !== live) return
+            const { sessionId, turnId, playbackSeq } = chunk
+            audio.claimOutput({
+              id: 'openai-realtime-audio',
+              stop: (reason) => {
+                const playback = { sessionId, turnId, playbackSeq }
+                if (openaiRealtime !== live) return false
+                return live.notifyPlaybackStopped(playback, async (target) => {
+                  try {
+                    // The renderer owns the playback clock. Read it while
+                    // stopping this specific queue, before clearing its state.
+                    return await request('stopLiveAudio', target, AbortSignal.timeout(500))
+                  } finally {
+                    // Also stop on timeout/failure, but never stop a newer queue.
+                    if (openaiRealtime === live) send('liveAudioStop', { reason, ...playback })
+                  }
+                })
+              },
+            })
+            send('liveAudioChunk', chunk)
+          },
+          onStopAudio(reason, playback) {
+            if (openaiRealtime !== live) return
+            audio.releaseOutput('openai-realtime-audio')
+            if (playback) {
+              return request('stopLiveAudio', playback, AbortSignal.timeout(500))
+            }
+            send('liveAudioStop', { reason })
+          },
+          onTranscript(entry) {
+            if (openaiRealtime !== live) return
+            send('liveTranscript', { provider: 'openai', ...entry })
+            if (entry.role === 'model') showReply(entry.text, true)
+          },
+          onText(entry) {
+            if (openaiRealtime !== live) return
+            send('liveTranscript', { provider: 'openai', role: 'model', ...entry })
+            showReply(entry.text, true)
+          },
+          onFreshFrame: () => openaiRealtime === live && captureLiveFrame(true),
+          onProposeActions(entry) {
+            if (openaiRealtime !== live || !live.isCallCurrent(entry)) {
+              return { status: 'cancelled', reason: 'stale_turn', executed: false }
+            }
+            return submitRealtimeProposal(session, entry)
+          },
+          onAnnotate(entry) {
+            if (openaiRealtime === live) showLiveMarks(entry)
+          },
+          onError(reason) {
+            if (openaiRealtime === live) send('error', reason)
+          },
+          onClose: () => stopLive('disconnected', live),
+        },
+      ))
+      return live
     })
-    const live = (openaiRealtime = new OpenAiRealtimeSession(
-      {
-        apiKey,
-        model,
-        voice,
-        inputSampleRate: LIVE_INPUT_SAMPLE_RATE,
-        tagFrame: (frame, id) => tagLiveFrame(electron.nativeImage, frame, id),
-      },
+  }
+
+  let source
+  const settings = liveOptions(config, options, electron.nativeImage, (...args) => {
+    if (source && sharedLive === source) return captureLiveFrame(...args)
+  })
+  const needsMic = !settings.protocol || settings.protocol.inputMode === 'microphone'
+  return connectLive(provider, needsMic, () => {
+    const live = (sharedLive = new LiveSession(
+      settings,
       {
         onState(status) {
-          if (openaiRealtime === live) send('liveState', formatLiveState('openai', status))
+          if (sharedLive === live) send('liveState', formatLiveState(provider, status))
         },
         onAudioChunk(chunk) {
-          if (openaiRealtime !== live) return
+          if (sharedLive !== live) return
           const { sessionId, turnId, playbackSeq } = chunk
           audio.claimOutput({
-            id: 'openai-realtime-audio',
+            id: 'shared-live-audio',
             stop: (reason) => {
               const playback = { sessionId, turnId, playbackSeq }
-              if (openaiRealtime !== live) return false
-              return live.notifyPlaybackStopped(playback, async (target) => {
-                try {
-                  // The renderer owns the playback clock. Read it while
-                  // stopping this specific queue, before clearing its state.
-                  return await request('stopLiveAudio', target, AbortSignal.timeout(500))
-                } finally {
-                  // Also stop on timeout/failure, but never stop a newer queue.
-                  if (openaiRealtime === live) send('liveAudioStop', { reason, ...playback })
-                }
-              })
+              if (sharedLive !== live || !live.notifyPlaybackStopped(playback)) return false
+              send('liveAudioStop', { reason, ...playback })
+              return true
             },
           })
           send('liveAudioChunk', chunk)
         },
-        onStopAudio(reason, playback) {
-          if (openaiRealtime !== live) return
-          audio.releaseOutput('openai-realtime-audio')
-          if (playback) {
-            return request('stopLiveAudio', playback, AbortSignal.timeout(500))
-          }
+        onStopAudio(reason) {
+          if (sharedLive !== live) return
+          audio.releaseOutput('shared-live-audio')
           send('liveAudioStop', { reason })
         },
         onTranscript(entry) {
-          if (openaiRealtime !== live) return
-          send('liveTranscript', { provider: 'openai', ...entry })
-          if (entry.role === 'model') showReply(entry.text, true)
+          if (sharedLive !== live) return
+          send('liveTranscript', { provider, ...entry })
+          if (entry.role === 'model') showReply(liveReplyText(entry), true)
         },
         onText(entry) {
-          if (openaiRealtime !== live) return
-          send('liveTranscript', { provider: 'openai', role: 'model', ...entry })
+          if (sharedLive !== live) return
+          send('liveTranscript', { provider, role: 'model', ...entry })
           showReply(entry.text, true)
         },
-        onFreshFrame: () => captureLiveFrame(true),
+        onFreshFrame: () => sharedLive === live && captureLiveFrame(true),
+        onSelectionFrame: () => sharedLive === live && captureLiveFrame(true, true),
         onProposeActions(entry) {
-          if (openaiRealtime !== live || !live.isCallCurrent(entry)) {
+          if (sharedLive !== live || !live.isCallCurrent(entry)) {
             return { status: 'cancelled', reason: 'stale_turn', executed: false }
           }
-          return submitRealtimeProposal(session, entry)
+          return submitLiveProposal(session, entry)
         },
         onAnnotate(entry) {
-          if (openaiRealtime === live) showLiveMarks(entry)
+          if (sharedLive === live) showLiveMarks(entry)
         },
         onError(reason) {
-          if (openaiRealtime === live) send('error', reason)
+          if (sharedLive === live) send('error', reason)
         },
-        onClose() {
-          if (openaiRealtime !== live) return
-          openaiRealtime = null
-          dropReply()
-          mark({ name: 'clearLive' })
-          stopLiveFrameLoop()
-          const hadMic = liveMic
-          liveMic = false
-          audio.releaseInput('openai-realtime')
-          audio.stopOutput('disconnected')
-          send('liveAudioStop', { reason: 'disconnected' })
-          if (hadMic) send('endMic')
-        },
+        onClose: () => stopLive('disconnected', live),
       },
     ))
-    try {
-      await live.connect()
-      if (openaiRealtime !== live) return null
-      liveMic = true
-      live.setMicActive(true)
-      return { sampleRate: LIVE_INPUT_SAMPLE_RATE, ...formatLiveState('openai', live.status()) }
-    } catch (e) {
-      if (openaiRealtime === live) stopLive('connect_failed')
-      throw e
-    }
-  }
-  const settings = liveOptions(config, options, electron.nativeImage, captureLiveFrame)
-  const needsMic = !settings.protocol || settings.protocol.inputMode === 'microphone'
-  stopLive('restarting')
-  const run = liveRun
-  const allowed = !needsMic || process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone')
-  if (run !== liveRun) return null
-  if (!allowed) throw Error('麦克风权限未开启')
-  if (needsMic) {
-    audio.claimInput({
-      id: 'shared-live',
-      stop: (reason) => stopLive(reason),
-    })
-  }
-  const live = (sharedLive = new LiveSession(
-    settings,
-    {
-      onState(status) {
-        if (sharedLive === live) send('liveState', formatLiveState(provider, status))
-      },
-      onAudioChunk(chunk) {
-        if (sharedLive !== live) return
-        const { sessionId, turnId, playbackSeq } = chunk
-        audio.claimOutput({
-          id: 'shared-live-audio',
-          stop: (reason) => {
-            const playback = { sessionId, turnId, playbackSeq }
-            if (sharedLive !== live || !live.notifyPlaybackStopped(playback)) return false
-            send('liveAudioStop', { reason, ...playback })
-            return true
-          },
-        })
-        send('liveAudioChunk', chunk)
-      },
-      onStopAudio(reason) {
-        if (sharedLive !== live) return
-        audio.releaseOutput('shared-live-audio')
-        send('liveAudioStop', { reason })
-      },
-      onTranscript(entry) {
-        if (sharedLive !== live) return
-        send('liveTranscript', { provider, ...entry })
-        if (entry.role === 'model') showReply(liveReplyText(entry), true)
-      },
-      onText(entry) {
-        if (sharedLive !== live) return
-        send('liveTranscript', { provider, role: 'model', ...entry })
-        showReply(entry.text, true)
-      },
-      onFreshFrame: () => captureLiveFrame(true),
-      onSelectionFrame: () => captureLiveFrame(true, true),
-      onProposeActions(entry) {
-        if (sharedLive !== live || !live.isCallCurrent(entry)) {
-          return { status: 'cancelled', reason: 'stale_turn', executed: false }
-        }
-        return submitLiveProposal(session, entry)
-      },
-      onAnnotate(entry) {
-        if (sharedLive === live) showLiveMarks(entry)
-      },
-      onError(reason) {
-        if (sharedLive === live) send('error', reason)
-      },
-      onClose() {
-        if (sharedLive !== live) return
-        sharedLive = null
-        dropReply()
-        mark({ name: 'clearLive' })
-        stopLiveFrameLoop()
-        const hadMic = liveMic
-        liveMic = false
-        audio.releaseInput('shared-live')
-        audio.stopOutput('disconnected')
-        send('liveAudioStop', { reason: 'disconnected' })
-        if (hadMic) send('endMic')
-      },
-    },
-  ))
-  try {
-    await live.connect()
-    if (sharedLive !== live) return null
-    liveMic = needsMic
-    live.setMicActive(needsMic)
-    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, ...formatLiveState(provider, live.status()) }
-  } catch (e) {
-    if (sharedLive === live) stopLive('connect_failed')
-    throw e
-  }
+    source = live
+    return live
+  })
 }
 
 function setLiveScreenShare(options = {}) {
