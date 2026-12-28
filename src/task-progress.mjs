@@ -507,7 +507,9 @@ export function createTaskProgress({
     }
 
     const lastAct = lastDispatched?.action
-    if (visibleChanged && !isFramePingPong && !loopedUrl) {
+    const sameRetry = stallEpisode?.dispatchSeqAtSuggest === dispatchSeq &&
+      lastObservation?.frameHash === frameHash && lastObservation?.focus === focus
+    if (visibleChanged && !isFramePingPong && !loopedUrl && !sameRetry) {
       // Genuine forward progress resets no-change click/scroll/read-only counters.
       nearbyNoChange = null
       noChangeScrollStreak = 0
@@ -544,7 +546,7 @@ export function createTaskProgress({
       frameHash,
       url: obs.url ? normalizeUrl(obs.url) : lastObservation?.url ?? '',
       visibleChanged,
-      isFramePingPong,
+      isFramePingPong: isFramePingPong || Boolean(sameRetry && lastObservation?.isFramePingPong),
     }
 
     if (loopedUrl) {
@@ -700,6 +702,9 @@ export function createTaskProgress({
       const recent = mutatingHistory.slice(-4)
       if (recent.some((entry) => actionMatchesForLoop(entry, probe, nearbyRadius))) return true
     }
+    // A repeating key sequence on genuinely new pages can be forward progress.
+    // Use the visual loop above, and the dedicated scroll detector for churn.
+    if (lastObservation?.visibleChanged && !lastObservation.isFramePingPong) return false
     if (mutatingHistory.length < 2) return false
     const prev2 = mutatingHistory.at(-2)
     const prev1 = mutatingHistory.at(-1)

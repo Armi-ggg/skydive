@@ -93,3 +93,31 @@ test('a verified existing state needs no input and cannot verify a later task', 
   assert.match(session.memory.at(-1).result, /未核实/)
   assert.equal(summarizeStateForSpeech(session.state, {lang: 'en'}), 'Check the result.')
 })
+
+for (const mode of ['dx', 'dy', 'keys']) {
+  test('stop alternating inputs before dispatch and wait for explicit resume · ' + mode, async () => {
+    let calls = 0
+    let resumed = false
+    const sent = []
+    const session = create({
+      async plan(task) {
+        calls++
+        await task.observeAfterInput(async () => resumed ? 'correct' : 'page-' + (sent.length % 2), String)
+        if (resumed || calls > 8) return response({ name: 'done', text: 'Finished' })
+        return response(mode === 'keys'
+          ? { name: 'key', key: sent.length % 2 ? 'down' : 'up' }
+          : { name: 'scroll', [mode]: sent.length % 2 ? 300 : -300 })
+      },
+      perform(a) { sent.push(a) },
+    })
+    await session.submit('Find July totals')
+    assert.equal(session.state.phase, 'paused')
+    assert.equal(session.state.stall.status, 'pause')
+    assert.equal(calls, 4)
+    assert.equal(sent.length, 2)
+    resumed = true
+    await session.resume()
+    assert.equal(session.state.phase, 'done')
+    assert.equal(sent.length, 2)
+  })
+}

@@ -41,7 +41,7 @@ import { containsSecretOrSensitive, isSameFocusOwner, suggestWorkflow } from './
 import { PlanningTurn, StalePlan, untilAbort } from './planning-turn.mjs'
 import { changeIntent, explain, localReply, progressOf, questionKind, requestClauses } from './paused-questions.mjs'
 import { Activity, TaskBudget, isPlainReceiptText } from './activity.mjs'
-import { createTaskProgress, planStableBatch } from './task-progress.mjs'
+import { createTaskProgress, oscillatingScroll, planStableBatch } from './task-progress.mjs'
 import { browserAddress, quickPlan, withdrawnAddress } from './fast.mjs'
 import { formatFollowUpRevision, validateFollowUpDecision } from './follow-up.mjs'
 import { normalizeBackgroundSearchRequest, parseBackgroundSearchRequest } from './background-browser.mjs'
@@ -161,18 +161,6 @@ function canRepeatNavigation(task, a, config) {
   if (task.before == null || task.frame == null || task.frame === task.before) return false
   const recent = task.history.slice(-6)
   return recent.length < 6 || !recent.every((old) => describe(old) === describe(a))
-}
-
-function oscillatingScroll(history, a) {
-  if (a.name !== 'scroll' || !a.dy) return false
-  const recent = history.slice(-4)
-  if (recent.length < 4 || !recent.every((old) => old.name === 'scroll' && old.dy)) return false
-  const dirs = [...recent.map((old) => Math.sign(old.dy)), Math.sign(a.dy)]
-  let reversals = 0
-  for (let i = 1; i < dirs.length; i++) {
-    if (dirs[i] !== dirs[i - 1]) reversals++
-  }
-  return reversals >= 2
 }
 
 // Coordinates are in thousandths of the viewport. Ignore small aiming errors.
@@ -396,7 +384,10 @@ function checkModelStep(task, a, config) {
     return
   }
   const last = task.history.slice(-2)
-  const scrollLoop = oscillatingScroll(task.history, a)
+  // An observed desktop run uses the progress decision below, including its
+  // pause and recovery semantics. Keep the fallback for unobserved plans.
+  const scrollLoop = !(config.desktop && task.progress && task.frame != null && !task.live) &&
+    oscillatingScroll(task.history, a)
   const repeatedNonClick =
     scrollLoop ||
     (!clicks.has(a.name) &&
@@ -3102,25 +3093,20 @@ export class Session {
           task.priorEvidence && task.evidence && this.host.hasVisibleProgress
             ? this.host.hasVisibleProgress(task.priorEvidence, task.evidence, task.history.at(-1))
             : task.before != null && task.frame !== task.before
-        const stallVerdict = task.progress.evaluateProposal([a], {
+        const stallVerdict = task.progress.evaluateProposal([a, ...task.pending.slice(1)], {
           focus: task.focus,
           frameHash: task.frame,
           visibleChanged,
           guide: cfg.guide,
           generation: task.progress.generation,
         })
-        const extendedStall =
-          stallVerdict &&
-          ['nearby_no_change', 'readonly_stall', 'redirect_loop', 'file_timeout', 'uncertain_replay'].includes(
-            stallVerdict.kind,
-          )
-        if (extendedStall && stallVerdict.status === 'suggest' && canRecoverValidation(task, cfg)) {
+        if (stallVerdict.status === 'suggest' && canRecoverValidation(task, cfg)) {
           throw new StalePlan('validation', {
             data: stallVerdict.feedback,
             fallbackError: Error(stallVerdict.message),
           })
         }
-        if (extendedStall && stallVerdict.status === 'pause') {
+        if (stallVerdict.status === 'pause') {
           this.interrupt('stall')
           this.update('paused', stallVerdict.message, { stall: stallVerdict })
           return
