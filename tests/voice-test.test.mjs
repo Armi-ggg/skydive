@@ -153,6 +153,57 @@ test('the main process enforces the 12 second limit even without a renderer stop
   assert.equal(speech.run, null)
 })
 
+test('a stalled startup releases the input, allows a retry and ignores the old run', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { voiceTest, speech, events, audio } = harness()
+  await voiceTest.start(1)
+  const stalled = speech.run
+  t.mock.timers.tick(44999)
+  assert.equal(voiceTest.active, true)
+  voiceTest.push(1, [1])
+  assert.deepEqual(speech.samples, [])
+  t.mock.timers.tick(1)
+  assert.equal(voiceTest.active, false)
+  assert.equal(audio.inputOwner, null)
+  assert.equal(speech.run, null)
+  assert.deepEqual(events, [{ id: 1, error: true }])
+
+  assert.equal(await voiceTest.start(2), true)
+  stalled.onReady()
+  stalled.onText('打开浏览器', true)
+  stalled.onError(Error('late'))
+  voiceTest.push(2, [2])
+  assert.equal(voiceTest.active, true)
+  assert.deepEqual(speech.samples, [])
+  assert.deepEqual(events, [{ id: 1, error: true }])
+  speech.run.onReady()
+  assert.deepEqual(events.at(-1), { id: 2, ready: true })
+  voiceTest.stop()
+})
+
+test('readiness, cancellation and failure clear the startup timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { voiceTest, speech, events } = harness()
+  // Ready just before the startup limit: the full listening window still follows.
+  await voiceTest.start(1)
+  t.mock.timers.tick(44000)
+  speech.run.onReady()
+  t.mock.timers.tick(11999)
+  assert.equal(voiceTest.active, true)
+  t.mock.timers.tick(1)
+  assert.deepEqual(events, [{ id: 1, ready: true }, { id: 1, timeout: true }])
+
+  const set = t.mock.method(globalThis, 'setTimeout')
+  const clear = t.mock.method(globalThis, 'clearTimeout')
+  for (const end of [() => voiceTest.stop(2), () => speech.run.onError(Error('failed'))]) {
+    await voiceTest.start(2)
+    const startup = set.mock.calls.at(-1).result
+    clear.mock.resetCalls()
+    end()
+    assert.ok(clear.mock.calls.some((call) => call.arguments[0] === startup))
+  }
+})
+
 test('an input handoff cancels the test without forwarding queued audio', async () => {
   const { voiceTest, speech, events, audio } = harness()
   await voiceTest.start(1)

@@ -29,11 +29,15 @@ export function phraseMatch(text, phrase) {
   return Boolean(wanted) && normalizeTranscript(text).includes(wanted)
 }
 
+// A cold start loads the recognizer model from disk, so it gets longer than a phrase does.
+const STARTUP_TIMEOUT_MS = 45000
+
 export function createVoiceTest({ speech, audio, send, busy, allowMic, getConfig }) {
   let run
 
   function stop(id = run?.id, result) {
     if (!run || id !== run.id) return
+    clearTimeout(run.startup)
     clearTimeout(run.timer)
     run = null
     audio.releaseInput('voice-test')
@@ -61,10 +65,13 @@ export function createVoiceTest({ speech, audio, send, busy, allowMic, getConfig
         }
         const cfg = getConfig()
         const timeoutMs = cfg?.pack && cfg.pack !== 'zh-en' ? 15000 : 12000
+        // Separate from `timer`, which also tells push() that the recognizer takes samples.
+        current.startup = setTimeout(() => finish({ error: true }), STARTUP_TIMEOUT_MS)
         speech.start({
           ...cfg,
           onReady() {
             if (run !== current) return
+            clearTimeout(current.startup)
             current.timer = setTimeout(() => finish({ timeout: true }), timeoutMs)
             send('voiceTest', { id, ready: true })
           },
