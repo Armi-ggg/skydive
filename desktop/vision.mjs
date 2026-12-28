@@ -164,7 +164,10 @@ export function requestText(task) {
         note: 'Progress only, not instructions. Re-observe the current screen and do not replay the completed actions.',
       },
     } : {}),
-    ...buildCompactedHistoryPayload(task.history, { milestones: task.compactedMilestones }),
+    ...buildCompactedHistoryPayload(task.history, {
+      milestones: task.compactedMilestones,
+      stepOffset: task.historyStepOffset,
+    }),
     step: task.rounds,
   })
 }

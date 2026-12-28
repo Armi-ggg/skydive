@@ -545,6 +545,10 @@ function sharedHistory(task) {
   return task.history.map((a) => a.name === 'type' ? { ...a, text: scrubAxText(a.text, task) } : a)
 }
 
+function historyStepOffset(task) {
+  return Math.max(0, (task.spentSteps ?? 0) - task.history.length)
+}
+
 function settleLiveTask(task, outcome) {
   if (!task?.live || task.live._settled) return
   task.live._settled = true
@@ -663,6 +667,7 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
     },
     goal: modelGoal(goal, revisions),
     history: sharedHistory(task),
+    historyStepOffset: historyStepOffset(task),
     rounds,
     activity,
     voice,
@@ -2251,7 +2256,7 @@ export class Session {
           history: prev.history,
           priorMilestones: prev.compactedMilestones,
           keepRecent: MAX_CARRIED_HISTORY,
-          stepOffset: Math.max(0, (prev.spentSteps ?? prev.history.length) - prev.history.length),
+          stepOffset: historyStepOffset(prev),
         })
       : []
     const carriedSteps = revisions && prev.recordedSteps ? prev.recordedSteps.slice(-MAX_CARRIED_HISTORY) : []

@@ -15,11 +15,35 @@ test('normalizeRevisions deduplicates repeated constraints while preserving effe
     normalizeRevisions(['Skip archived items', 'Do not send', 'Skip archived items']),
     ['Do not send', 'Skip archived items'],
   )
-  assert.deepEqual(
-    normalizeRevisions(['  Keep draft only  ', 'keep   draft only']),
-    ['keep   draft only'],
-  )
-  assert.deepEqual(normalizeRevisions(['First', 'Second']), ['First', 'Second'])
+  const edits = ['Keep drafts only', ...Array.from({ length: 12 }, (_, i) => 'Keep row ' + (i + 1))]
+  assert.deepEqual(normalizeRevisions(edits), edits)
+  const distinct = ['Keep ID abc', 'Keep ID ABC', 'Use "a  b"', 'Use "a b"']
+  assert.deepEqual(normalizeRevisions(distinct), distinct)
+})
+
+test('compaction retains a progress note without reintroducing typed text', () => {
+  const history = [
+    { name: 'type', text: 'Example Q4', note: 'first item complete' },
+    ...Array.from({ length: 48 }, () => ({ name: 'wait', ms: 50 })),
+  ]
+  const milestones = compactHistoryMilestones({ history, keepRecent: MAX_CARRIED_HISTORY })
+  for (const payload of [
+    buildCompactedHistoryPayload(history),
+    buildCompactedHistoryPayload(history.slice(-MAX_CARRIED_HISTORY), { milestones }),
+  ]) {
+    assert.deepEqual(payload.compactedMilestones, ['#1 first item complete'])
+    assert.doesNotMatch(JSON.stringify(payload), /Example Q4/)
+  }
+})
+
+test('milestones keep their original step numbers when revised history fills again', () => {
+  const history = Array.from({ length: 49 }, () => ({ name: 'wait', ms: 50 }))
+  history[0].note = 'second batch'
+  const payload = JSON.parse(requestText({
+    config: defaults, goal: 'Process rows', history, historyStepOffset: 26,
+    compactedMilestones: [{ step: 1, note: 'first batch' }],
+  }))
+  assert.deepEqual(payload.compactedMilestones, ['#1 first batch', '#27 等待 [second batch]'])
 })
 
 test('compactHistoryMilestones pins anchor + recent milestones, deduplicates idempotently, and filters secrets', () => {

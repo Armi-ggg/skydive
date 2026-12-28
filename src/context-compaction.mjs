@@ -7,7 +7,6 @@ export const RECENT_HISTORY_LIMIT = 12
 export const MAX_SUMMARY_ITEMS = 36
 export const MAX_COMPACTED_MILESTONES = 16
 export const MAX_MILESTONE_NOTE_LEN = 180
-export const MAX_NORMALIZED_REVISIONS = 12
 
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/g
 
@@ -45,22 +44,9 @@ function formatMilestone(item) {
 
 // Keep exact revision precedence order while deduplicating repeated identical
 // revisions (retaining the latest occurrence so precedence semantics never shift).
-export function normalizeRevisions(revisions, { maxRevisions = MAX_NORMALIZED_REVISIONS } = {}) {
-  const list = Array.isArray(revisions) ? revisions : []
-  const cleaned = list
-    .map((item) => (typeof item === 'string' ? item.trim() : ''))
-    .filter(Boolean)
-  if (cleaned.length <= 1) return cleaned
-  const seen = new Set()
-  const dedupedReversed = []
-  for (let i = cleaned.length - 1; i >= 0; i--) {
-    const key = cleaned[i].replace(/\s+/g, ' ').toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    dedupedReversed.push(cleaned[i])
-  }
-  const deduped = dedupedReversed.reverse()
-  return deduped.length > maxRevisions ? deduped.slice(-maxRevisions) : deduped
+export function normalizeRevisions(revisions) {
+  const cleaned = revisions.map((item) => item.trim()).filter(Boolean)
+  return [...new Set(cleaned.reverse())].reverse()
 }
 
 // Extract and merge sanitized progress milestones from evicted history steps.
@@ -89,8 +75,10 @@ export function compactHistoryMilestones({
   for (let i = 0; i < evicted.length; i++) {
     const item = evicted[i]
     if (!item || typeof item.note !== 'string' || !item.note.trim()) continue
+    // describe(type) includes the entire input, even when the planner saw a redacted label.
+    const action = item.name === 'type' ? '' : describe(item)
     const clean = sanitizeMilestoneEntry(
-      { step: stepOffset + i + 1, action: describe(item), note: item.note },
+      { step: stepOffset + i + 1, action, note: item.note },
       { maxNoteLen },
     )
     if (clean) candidates.push(clean)
@@ -122,6 +110,7 @@ export function buildCompactedHistoryPayload(
   history,
   {
     milestones = [],
+    stepOffset = 0,
     recentLimit = RECENT_HISTORY_LIMIT,
     summaryLimit = MAX_SUMMARY_ITEMS,
     maxMilestones = MAX_COMPACTED_MILESTONES,
@@ -134,7 +123,7 @@ export function buildCompactedHistoryPayload(
     history: list.slice(0, omittedCount),
     priorMilestones: milestones,
     keepRecent: 0,
-    stepOffset: 0,
+    stepOffset,
     maxMilestones,
   })
 
