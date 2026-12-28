@@ -209,7 +209,6 @@ const sources = {
     'import-review.css',
     'index.html',
     'composer-status.mjs',
-    'checkpoint-status.mjs',
     'ink.css',
     'ink.mjs',
     'lab.mjs',

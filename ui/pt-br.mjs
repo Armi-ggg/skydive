@@ -48,6 +48,7 @@ export const ptBR = {
   "Checkpoint recovery is on.": "A recuperação está ativada.",
   "Checkpoint recovery is off.": "A recuperação está desativada.",
   "Checkpoint saved — survives restart for up to 24 hours.": "Ponto de retomada salvo — mantido após reiniciar por até 24 horas.",
+  "Could not clear the checkpoint. Check local storage permissions.": "Não foi possível apagar o ponto de retomada. Verifique as permissões de armazenamento local.",
   "Could not save checkpoint — this paused task will be lost on exit.": "Não foi possível salvar o ponto de retomada — esta tarefa pausada será perdida ao sair.",
   "Saved checkpoint expired or changed — will not survive restart.": "O ponto de retomada salvo expirou ou mudou — não será restaurado após reiniciar.",
   "Checkpoint cleared — this paused task will be lost on exit.": "Ponto de retomada apagado — esta tarefa pausada será perdida ao sair.",

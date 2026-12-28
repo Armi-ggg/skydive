@@ -47,7 +47,7 @@ import { formatFollowUpRevision, validateFollowUpDecision } from './follow-up.mj
 import { normalizeBackgroundSearchRequest, parseBackgroundSearchRequest } from './background-browser.mjs'
 import { planLocal, withdrawnCommand as withdrawn } from './local.mjs'
 import {
-  emptySessionMemory, normalizeSessionMemory, projectCheckpoint, setSessionCheckpoint,
+  emptySessionMemory, normalizeSessionMemory, projectCheckpoint, setSessionCheckpoint, SESSION_MEMORY_TTL_MS,
 } from './session-memory.mjs'
 
 export const COUNTDOWN_MS = 2500
@@ -985,6 +985,20 @@ export class Session {
     return Boolean(this.memoryStore && this.persistedMemory.checkpoint)
   }
 
+  #checkpointTimer
+
+  #trackCheckpointExpiry() {
+    clearTimeout(this.#checkpointTimer)
+    if (!this.state.checkpointPersisted) return
+    const expiresAt = this.persistedMemory.checkpoint.savedAt + SESSION_MEMORY_TTL_MS
+    this.#checkpointTimer = setTimeout(() => {
+      if (this.state.phase !== 'paused' || !this.state.checkpointPersisted) return
+      this.state = { ...this.state, checkpointPersisted: false, checkpointReason: 'expired' }
+      this.publish(this.state)
+    }, expiresAt - Date.now())
+    this.#checkpointTimer.unref?.()
+  }
+
   #loadPersistedMemory() {
     try {
       const value = this.memoryStore.load()
@@ -1002,26 +1016,24 @@ export class Session {
     if (store == null) {
       if (!this.memoryStore) return true
       const old = this.memoryStore
+      clearTimeout(this.#checkpointTimer)
       this.memoryStore = null
       this.persistedMemory = emptySessionMemory()
       if (this.task?.restoredScope) this.stop()
-      else if (this.task) {
-        this.task.memoryExcluded = true
-        if (this.state.phase === 'paused' && this.state.checkpointPersisted !== undefined) {
-          this.state = { ...this.state, checkpointPersisted: false, checkpointReason: 'cleared' }
-          if (publish) this.publish(this.state)
-        }
-      }
+      else if (this.task) this.task.memoryExcluded = true
       // Disable memory even if the filesystem cannot remove the old file;
       // surface the failure to the settings caller, never its contents.
       try {
-        if (old.clear() === false) throw Error('memory')
-        this.memoryCheckpointRevoked = false
-        return true
+        this.memoryCheckpointRevoked = old.clear() === false
       } catch {
         this.memoryCheckpointRevoked = true
-        return false
       }
+      if (this.state.phase === 'paused' && this.state.checkpointPersisted !== undefined) {
+        const checkpointReason = this.memoryCheckpointRevoked ? 'clear_failed' : 'cleared'
+        this.state = { ...this.state, checkpointPersisted: false, checkpointReason }
+        if (publish) this.publish(this.state)
+      }
+      return !this.memoryCheckpointRevoked
     }
     if (this.task || this.controller) return false
     if (!['load', 'save', 'clear'].every(op => typeof store[op] === 'function')) return false
@@ -1136,6 +1148,7 @@ export class Session {
       ...(task.checkpoint ? { checkpoint: true } : {}),
       ...(this.config.reviseGoal ? { canRevise: true } : {}),
     }
+    this.#trackCheckpointExpiry()
     if (publish) this.publish(this.state)
     return true
   }
@@ -1151,7 +1164,7 @@ export class Session {
     this.state = {
       ...this.state,
       checkpointPersisted: false,
-      checkpointReason: this.memoryCheckpointRevoked ? 'cleared' : 'expired',
+      checkpointReason: this.memoryCheckpointRevoked ? 'clear_failed' : 'expired',
       text: 'The saved task expired, changed, or is unavailable. Stop and start a new task.',
     }
     this.publish(this.state)
@@ -1190,7 +1203,7 @@ export class Session {
       const persisted = Boolean(this.hasStoredCheckpoint && !this.memoryCheckpointRevoked && !this.memoryLoadUncertain)
       return {
         persisted,
-        reason: persisted ? 'saved' : (this.memoryCheckpointRevoked ? 'cleared' : 'expired'),
+        reason: persisted ? 'saved' : (this.memoryCheckpointRevoked ? 'clear_failed' : 'expired'),
       }
     }
     if (!task) {
@@ -1211,7 +1224,7 @@ export class Session {
       const saved = this.#saveCheckpoint(checkpoint)
       return { persisted: saved === true, reason: saved === true ? 'saved' : 'write_failed' }
     }
-    this.#invalidateStoredCheckpoint()
+    if (!this.#invalidateStoredCheckpoint()) return { persisted: false, reason: 'clear_failed' }
     return { persisted: false, reason: this.#checkpointIneligibleReason(task) }
   }
 
@@ -1313,6 +1326,7 @@ export class Session {
       }
       else if (this.task && ['done', 'error', 'idle'].includes(phase)) this.#invalidateStoredCheckpoint()
     }
+    this.#trackCheckpointExpiry()
     this.publish(this.state)
   }
 

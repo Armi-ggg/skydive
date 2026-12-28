@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Session } from '../src/session.mjs'
 import { emptySessionMemory, SESSION_MEMORY_TTL_MS } from '../src/session-memory.mjs'
-import { pausedCheckpointNotice } from '../ui/checkpoint-status.mjs'
+import { pausedCheckpointNotice } from '../ui/composer-status.mjs'
 
 function makeMemoryStore({ failSave = false, now = () => Date.now() } = {}) {
   let state = emptySessionMemory()
@@ -40,7 +40,10 @@ function makeSession({ store, plan, perform = async () => ({ ok: true }) } = {})
     perform,
   }
   const states = []
-  const session = new Session(host, (s) => states.push(s), { roundsPerCheckpoint: 1 })
+  const session = new Session(host, (state) => {
+    states.push(state)
+    if (state.phase === 'review') queueMicrotask(() => session.review(state.id, true))
+  }, { roundsPerCheckpoint: 1 })
   session.config = { ...session.config, mode: 'vision', desktop: true, countdown: false, fastClicks: true }
   if (store) session.setMemoryStore(store, { publish: false, restoreCheckpoint: false })
   return { session, host, states }
@@ -73,6 +76,40 @@ test('pausedCheckpointNotice maps every paused persistence state and hides other
   }
 })
 
+test('a paused checkpoint expires at its original deadline, including after restart', async (t) => {
+  const store = makeMemoryStore()
+  const plan = async () => [{ name: 'click', x: 200, y: 200 }]
+  const original = makeSession({ store, plan })
+  await original.session.submit('Open Settings')
+  // Freeze time only after the click has settled, then save a fresh pause.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  original.session.update('paused', 'Pause before restart')
+  assert.equal(original.session.state.checkpointPersisted, true)
+  t.mock.timers.tick(SESSION_MEMORY_TTL_MS - 1000)
+  const restored = makeSession({ plan })
+  restored.session.setMemoryStore(store)
+  t.mock.timers.tick(999)
+  for (const { session } of [original, restored]) assert.equal(session.state.checkpointPersisted, true)
+  t.mock.timers.tick(1)
+  for (const { session, states } of [original, restored]) {
+    assert.equal(session.state.phase, 'paused')
+    assert.equal(states.at(-1).checkpointReason, 'expired')
+    assert.equal(states.at(-1).checkpointPersisted, false)
+  }
+})
+
+test('opting out reports failed deletion without publishing a successful clear', async () => {
+  const store = makeMemoryStore()
+  const { session, states } = makeSession({ store, plan: async () => [{ name: 'click', x: 200, y: 200 }] })
+  await session.submit('Open Settings')
+  store.clear = () => false
+  assert.equal(session.setMemoryStore(null), false)
+  assert.ok(store.state.checkpoint)
+  assert.equal(states.some(s => s.checkpointReason === 'cleared'), false)
+  assert.equal(states.at(-1).checkpointReason, 'clear_failed')
+  assert.equal(pausedCheckpointNotice(session.state).kind, 'error')
+})
+
 test('Session distinguishes saved click-only, voice, typed, summary-attached, write-failed, cleared, and expired checkpoints', async () => {
   // 1. Eligible click-only task -> saved
   let clock = Date.now()
@@ -81,11 +118,7 @@ test('Session distinguishes saved click-only, voice, typed, summary-attached, wr
     store,
     plan: async () => [{ name: 'click', x: 200, y: 200 }],
   })
-  const clickWork = clickRun.session.submit('Open Settings')
-  // Approve the click if review is prompted
-  await new Promise((r) => setTimeout(r, 10))
-  if (clickRun.session.state.phase === 'review') clickRun.session.review(clickRun.session.state.id, true)
-  await clickWork
+  await clickRun.session.submit('Open Settings')
   assert.equal(clickRun.session.state.phase, 'paused')
   assert.equal(clickRun.session.state.checkpointPersisted, true)
   assert.equal(clickRun.session.state.checkpointReason, 'saved')
@@ -116,10 +149,7 @@ test('Session distinguishes saved click-only, voice, typed, summary-attached, wr
     store: voiceStore,
     plan: async () => [{ name: 'click', x: 200, y: 200 }],
   })
-  const voiceWork = voiceRun.session.submit('Open Settings', { voice: true })
-  await new Promise((r) => setTimeout(r, 10))
-  if (voiceRun.session.state.phase === 'review') voiceRun.session.review(voiceRun.session.state.id, true)
-  await voiceWork
+  await voiceRun.session.submit('Open Settings', { voice: true })
   assert.equal(voiceRun.session.state.phase, 'paused')
   assert.equal(voiceRun.session.state.checkpointPersisted, false)
   assert.equal(voiceRun.session.state.checkpointReason, 'voice')
@@ -130,10 +160,7 @@ test('Session distinguishes saved click-only, voice, typed, summary-attached, wr
     store: typedStore,
     plan: async () => [{ name: 'type', text: 'hello' }],
   })
-  const typedWork = typedRun.session.submit('Type greeting')
-  await new Promise((r) => setTimeout(r, 10))
-  if (typedRun.session.state.phase === 'review') typedRun.session.review(typedRun.session.state.id, true)
-  await typedWork
+  await typedRun.session.submit('Type greeting')
   assert.equal(typedRun.session.state.phase, 'paused')
   assert.equal(typedRun.session.state.checkpointPersisted, false)
   assert.equal(typedRun.session.state.checkpointReason, 'typed')
@@ -145,10 +172,7 @@ test('Session distinguishes saved click-only, voice, typed, summary-attached, wr
     plan: async () => [{ name: 'click', x: 200, y: 200 }],
   })
   summaryRun.session.attachSummary({ read: () => ({ title: 'Note', body: 'Context' }), revoke: () => {} })
-  const summaryWork = summaryRun.session.submit('Check summary task')
-  await new Promise((r) => setTimeout(r, 10))
-  if (summaryRun.session.state.phase === 'review') summaryRun.session.review(summaryRun.session.state.id, true)
-  await summaryWork
+  await summaryRun.session.submit('Check summary task')
   assert.equal(summaryRun.session.state.phase, 'paused')
   assert.equal(summaryRun.session.state.checkpointPersisted, false)
   assert.equal(summaryRun.session.state.checkpointReason, 'summary')
@@ -159,10 +183,7 @@ test('Session distinguishes saved click-only, voice, typed, summary-attached, wr
     store: failingStore,
     plan: async () => [{ name: 'click', x: 200, y: 200 }],
   })
-  const failWork = failRun.session.submit('Open Settings')
-  await new Promise((r) => setTimeout(r, 10))
-  if (failRun.session.state.phase === 'review') failRun.session.review(failRun.session.state.id, true)
-  await failWork
+  await failRun.session.submit('Open Settings')
   assert.equal(failRun.session.state.phase, 'paused')
   assert.equal(failRun.session.state.checkpointPersisted, false)
   assert.equal(failRun.session.state.checkpointReason, 'write_failed')
@@ -174,10 +195,7 @@ test('Session distinguishes saved click-only, voice, typed, summary-attached, wr
     store: clearStore,
     plan: async () => [{ name: 'click', x: 200, y: 200 }],
   })
-  const clearWork = clearRun.session.submit('Open Settings')
-  await new Promise((r) => setTimeout(r, 10))
-  if (clearRun.session.state.phase === 'review') clearRun.session.review(clearRun.session.state.id, true)
-  await clearWork
+  await clearRun.session.submit('Open Settings')
   assert.equal(clearRun.session.state.checkpointPersisted, true)
   assert.equal(clearRun.session.setMemoryStore(null, { publish: true }), true)
   assert.equal(clearRun.session.state.checkpointPersisted, false)
