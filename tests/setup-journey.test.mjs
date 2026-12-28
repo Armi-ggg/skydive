@@ -112,7 +112,15 @@ function createFakeDom() {
       this.children.push(child)
       return child
     }
+    focus() {
+      this.ownerDocument.activeElement = this
+    }
+    contains(node) {
+      return this.find((child) => child === node) !== null
+    }
     replaceChildren(...nodes) {
+      if (this.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = null
+      for (const child of this.children) child.parentNode = null
       this.children = []
       for (const n of nodes) this.appendChild(n)
     }
@@ -149,6 +157,7 @@ function createFakeDom() {
   }
   const doc = {
     head: null,
+    activeElement: null,
     createElement(tag) { return new FakeElement(tag, doc) },
     querySelector(sel) {
       if (sel === 'style[data-skydive-setup-journey]') {
@@ -161,6 +170,38 @@ function createFakeDom() {
   const root = new FakeElement('div', doc)
   return { doc, root }
 }
+
+test('setup tabs keep focus across arrow presses and a permission refresh', async () => {
+  const { root, doc } = createFakeDom()
+  const permissions = Promise.withResolvers()
+  const { controller } = mountSetupJourney(root, {
+    initialState: { platform: 'win32', currentStep: 'trial' },
+    checkPermissions: () => permissions.promise,
+  })
+  const selected = () => root.find((node) => node.getAttribute('aria-selected') === 'true')
+  const press = (key, step) => {
+    let prevented = false
+    doc.activeElement.dispatchEvent({ type: 'keydown', key, preventDefault() { prevented = true } })
+    assert.equal(selected().dataset.stepTab, step)
+    assert.equal(doc.activeElement, selected())
+    assert.equal(prevented, true)
+  }
+  selected().focus()
+  press('ArrowRight', 'permissions')
+  permissions.resolve({ display: true })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(doc.activeElement, selected())
+  press('ArrowRight', 'model')
+  press('ArrowLeft', 'permissions')
+  press('ArrowLeft', 'trial')
+  press('ArrowLeft', 'components')
+  press('ArrowRight', 'trial')
+
+  const input = root.appendChild(doc.createElement('input'))
+  input.focus()
+  controller.update({ offline: true })
+  assert.equal(doc.activeElement, input)
+})
 
 test('late source probes cannot restore a previously selected speech pack', async () => {
   const { root } = createFakeDom()

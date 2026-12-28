@@ -1049,6 +1049,7 @@ export function mountSetupJourney(root, callbacks = {}) {
     showingPermissions = !snap.dismissed && snap.currentStep === 'permissions' && snap.platform !== 'web'
     if (wasShowing && !showingPermissions) permissionCheck++
     if (!wasShowing && showingPermissions && callbacks.checkPermissions) void runAction(refreshPermissions, copy.failure)
+    const restoreTabFocus = doc.activeElement?.getAttribute('role') === 'tab' && container.contains(doc.activeElement)
     container.replaceChildren()
     container.dataset.dismissed = snap.dismissed ? 'yes' : 'no'
     container.dataset.step = snap.currentStep
@@ -1141,6 +1142,7 @@ export function mountSetupJourney(root, callbacks = {}) {
     foot.appendChild(left)
     foot.appendChild(nextBtn)
     container.appendChild(foot)
+    if (restoreTabFocus) tabs.children[idx].focus({ preventScroll: true })
   }
 
   function onKeyDown(event) {
@@ -1156,6 +1158,7 @@ export function mountSetupJourney(root, callbacks = {}) {
     }
     if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
       if (event.target?.getAttribute?.('role') === 'tab') {
+        event.preventDefault()
         const snap = controller.getState()
         const idx = SETUP_JOURNEY_STEPS.indexOf(snap.currentStep)
         const nextIdx = (idx + (event.key === 'ArrowRight' ? 1 : -1) + SETUP_JOURNEY_STEPS.length) % SETUP_JOURNEY_STEPS.length
