@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { Activity } from '../src/activity.mjs'
 import { observedLabel, ocrTarget } from '../src/actions.mjs'
 import { loadConfig } from '../desktop/config.mjs'
-import { createGoalVerifier, planWithGoalCheck } from '../desktop/goal-check.mjs'
+import { createGoalVerifier, planWithGoalCheck, requiresSave } from '../desktop/goal-check.mjs'
 import { canvasGoal, canvasGoalMet, defaultPoster } from '../src/canvas-state.mjs'
 
 test('Jev receives the goal and evidence with its own credential and can finish a task', async () => {
@@ -442,5 +442,182 @@ test('guardOutcome triggers corrective replanning when Valen or Jev returns high
     })
     assert.deepEqual(result, corrective)
     assert.deepEqual(feedback, [undefined, { result: 'incomplete' }])
+  }
+})
+
+test('PT and ES save requests wait for both a save action and a new visible receipt', async () => {
+  for (const [goal, label, oldReceipt, pending, receipt] of [
+    ['Preencha o fornecedor e salve o rascunho.', 'Salvar rascunho', 'Rascunho antigo salvo', 'Rascunho não salvo', 'Rascunho 142 salvo'],
+    ['Completa el proveedor y guarda el borrador.', 'Guardar borrador', 'Borrador anterior guardado', 'Borrador no guardado', 'Borrador 142 guardado'],
+  ]) {
+    const activity = new Activity()
+    const wait = [{ name: 'wait', ms: 100 }]
+    let checks = 0
+    const observe = (history, rows, plan) => planWithGoalCheck({
+      task: { goal, activity, history, canVerifyGoal: () => true },
+      visibleState: { ocrRows: [rows] },
+      verifier: { name: 'mock', decide: async () => {
+        checks++
+        return { choice: 'complete', probability: 0.99 }
+      } },
+      plan, signal: new AbortController().signal,
+    })
+    const save = { name: 'click', [ocrTarget]: label }
+    assert.deepEqual(await observe([], [label, oldReceipt, pending], async () => wait), wait)
+    assert.deepEqual(await observe([save], [label, oldReceipt], async () => wait), wait)
+    assert.deepEqual(await observe([save], [label, oldReceipt, pending], async () => wait), wait)
+    const negativeStatus = label.startsWith('Salvar')
+      ? 'O rascunho não está salvo com sucesso'
+      : 'El borrador no está guardado correctamente'
+    assert.deepEqual(await observe([save], [negativeStatus], async () => wait), wait)
+    assert.deepEqual(await observe([save], [receipt.replace('142', '141'), negativeStatus.normalize('NFD')], async () => wait), wait)
+    // OCR can split one status into several boxes on the same line.
+    const negatives = label.startsWith('Salvar')
+      ? [['Rascunho não', 'salvo'], ['Rascunho não foi', 'salvo com sucesso']]
+      : [['Borrador no está', 'guardado'], ['Borrador no', 'guardado correctamente']]
+    for (const cells of negatives) {
+      assert.deepEqual(await observe([save], cells, async () => wait), wait)
+    }
+    assert.equal(checks, 0, goal)
+    assert.equal((await observe([save], [receipt], async () => { throw Error('no plan') }))[0].name, 'done')
+    assert.equal(checks, 1)
+  }
+})
+
+test('save intent follows localized revisions, not quoted text or unrelated phrases', () => {
+  for (const revision of [
+    'Não precisa salvar o rascunho.', 'No hace falta guardar el borrador.', 'No es necesario guardar el borrador.',
+    'Não clique no botão Salvar.', 'Não clique em “Salvar”.', 'Não clique no botão “Salvar rascunho”.', 'Não quero que salve.', 'Não é para salvar.',
+    'No pulses el botón Guardar.', 'No presiones el botón «Guardar».', 'No pulses el botón “Guardar borrador”.', 'No quiero que guardes.',
+    'Não quero salvar o rascunho.', 'No quiero guardar el borrador.', 'Não salve o rascunho.', 'No guardes el borrador.', 'Sem salvar.', 'Sin guardar.', 'Não clique em salvar.', 'No hagas clic en guardar.']) {
+    assert.equal(requiresSave({ originalRequest: 'Click Save draft.', revisions: [revision] }), false, revision)
+  }
+  for (const revision of ['Salve o rascunho.', 'Guarda el borrador.', 'Clique em “Salvar”.', 'Clique no botão “Salvar rascunho”.', 'Haz clic en «Guardar».', 'Pulsa el botón “Guardar borrador”.']) {
+    assert.equal(requiresSave({ originalRequest: 'Do not save.', revisions: [revision] }), true, revision)
+  }
+  assert.equal(requiresSave({ originalRequest: 'Guarda el borrador.', revisions: ['Escribe “no guardes el borrador”.'] }), true)
+  assert.equal(requiresSave({ originalRequest: 'Salve o rascunho.', revisions: ['Não clique no botão Busca.'] }), true)
+  assert.equal(requiresSave({ originalRequest: 'Salve o rascunho.', revisions: ['Não clique no botão Salvar.', 'Clique no botão Salvar.'] }), true)
+  for (const literal of ['Digite “salve o rascunho”.', 'Escribe «guarda el borrador».', 'Guarda silencio.', 'Mude a cor da guarda.', 'O guia explica como salvar o rascunho.', 'Explica cómo guardar el borrador.']) {
+    assert.equal(requiresSave(literal), false, literal)
+  }
+  assert.equal(requiresSave('Fill in the form and save the draft.'), true)
+  assert.equal(requiresSave('填写供应商并保存草稿。'), true)
+})
+
+test('split negative OCR status does not poison the next affirmative receipt', async () => {
+  for (const [goal, negative, positive, label] of [
+    ['Guarda el borrador.', ['Borrador no está', 'guardado'], ['Borrador', 'guardado'], 'Guardar'],
+    ['Guarda el borrador.', ['El borrador no ha sido', 'guardado'], ['Borrador', 'guardado'], 'Guardar'],
+    ['Salve o rascunho.', ['Rascunho não foi', 'salvo'], ['Rascunho', 'salvo'], 'Salvar'],
+  ]) {
+    const activity = new Activity()
+    const wait = [{ name: 'wait', ms: 100 }]
+    const save = { name: 'click', [ocrTarget]: label }
+    let checked = 0
+    const observe = (history, ocrRows, plan = async () => wait) => planWithGoalCheck({
+      task: { goal, history, activity, canVerifyGoal: () => true }, visibleState: { ocrRows },
+      verifier: { name: 'mock', decide: async () => {
+        checked++
+        return { choice: 'complete', probability: 0.99 }
+      } },
+      plan, signal: new AbortController().signal,
+    })
+    assert.deepEqual(await observe([], [negative]), wait)
+    assert.deepEqual(await observe([save], [negative]), wait)
+    assert.equal(checked, 0)
+    const done = await observe([save], [positive], async () => { throw Error('no plan') })
+    assert.equal(done[0].name, 'done')
+    assert.equal(checked, 1)
+  }
+})
+
+test('Portuguese click preposition no does not negate the Spanish button name', () => {
+  for (const revision of ['Clique no “Guardar”.', 'Clique no Guardar.', 'Clique no «Guardar borrador».', 'Clique no botão Guardar.']) {
+    assert.equal(requiresSave({ originalRequest: 'Click Save draft.', revisions: [revision] }), true, revision)
+    assert.equal(requiresSave({ originalRequest: 'Do not save.', revisions: [revision] }), true, revision)
+  }
+  for (const revision of ['Não clique no “Guardar”.', 'No pulses «Guardar».', 'No guardes el borrador.']) {
+    assert.equal(requiresSave({ originalRequest: 'Click Save draft.', revisions: [revision] }), false, revision)
+  }
+})
+
+test('a coordinated explanatory infinitive is not an independent save instruction', () => {
+  for (const text of [
+    'Abre el documento y explica cómo editar y guardar el borrador.',
+    'Abra o documento e explique como editar e salvar o rascunho.',
+    'Explica cómo editar y guardar el borrador.',
+    'Explica como editar, revisar y guardar el borrador.',
+    'Explique como editar e salvar o rascunho.',
+    'Mostre como editar, revisar e salvar o rascunho.',
+  ]) {
+    assert.equal(requiresSave(text), false, text)
+    assert.equal(requiresSave({ originalRequest: 'Do not save.', revisions: [text] }), false, text)
+  }
+  for (const text of [
+    'Abre el documento y guarda el borrador.',
+    'Abra o documento e salve o rascunho.',
+    'Editar el documento y guardar el borrador.',
+    'Editar o documento e salvar o rascunho.',
+    'Use o documento como modelo e salvar o rascunho.',
+    'Usa el documento como modelo y guardar el borrador.',
+    'Explain the steps. Guarda el borrador.',
+    'Explique como editar. Salve o rascunho.',
+    'Explique como editar e salve o rascunho.',
+    'Explica cómo editar y guarda el borrador.',
+    'Explica cómo editar y quiero guardar el borrador.',
+    'Explique como editar e quero salvar o rascunho.',
+  ]) {
+    assert.equal(requiresSave(text), true, text)
+  }
+})
+test('mixed-language click revisions still wait for save evidence while explanations can finish', async () => {
+  const wait = [{ name: 'wait', ms: 100 }]
+  const done = [{ name: 'done', text: 'Explained' }]
+  let checks = 0
+  const observe = (goal, plan) => planWithGoalCheck({
+    task: { goal, activity: new Activity(), history: [], canVerifyGoal: () => true },
+    visibleState: { ocrRows: [['Borrador', 'Guardar']] },
+    verifier: { name: 'mock', decide: async () => {
+      checks++
+      return { choice: 'complete', probability: 0.99 }
+    } },
+    plan, signal: new AbortController().signal,
+  })
+  const goal = { originalRequest: 'Click Save draft.', revisions: ['Clique no “Guardar”.'] }
+  assert.deepEqual(await observe(goal, async () => wait), wait)
+  assert.equal(checks, 0)
+  for (const text of [
+    'Abre el documento y explica cómo editar y guardar el borrador.',
+    'Abra o documento e explique como editar e salvar o rascunho.',
+  ]) {
+    assert.equal((await observe(text, async () => done))[0].name, 'done')
+  }
+  assert.equal(checks, 2)
+})
+test('an independent old receipt on a negative OCR row is not treated as fresh after the row changes', async () => {
+  for (const [goal, mixed, stale, fresh, label] of [
+    ['Salve o rascunho.', ['Rascunho atual não', 'salvo', 'Rascunho 123 salvo'], 'Rascunho 123 salvo', 'Rascunho 124 salvo', 'Salvar'],
+    ['Guarda el borrador.', ['Borrador actual no está', 'guardado', 'Borrador 123 guardado'], 'Borrador 123 guardado', 'Borrador 124 guardado', 'Guardar'],
+    ['Guarda el borrador.', ['Borrador 123 guardado', 'Borrador actual no', 'está', 'guardado', 'Borrador anterior no guardado'], 'Borrador 123 guardado', 'Borrador 124 guardado', 'Guardar'],
+  ]) {
+    const activity = new Activity()
+    const wait = [{ name: 'wait', ms: 100 }]
+    const save = { name: 'click', [ocrTarget]: label }
+    let checked = 0
+    const observe = (history, ocrRows, plan = async () => wait) => planWithGoalCheck({
+      task: { goal, history, activity, canVerifyGoal: () => true }, visibleState: { ocrRows },
+      verifier: { name: 'mock', decide: async () => {
+        checked++
+        return { choice: 'complete', probability: 0.99 }
+      } },
+      plan, signal: new AbortController().signal,
+    })
+    assert.deepEqual(await observe([], [mixed]), wait)
+    assert.deepEqual(await observe([save], [[stale]]), wait)
+    assert.equal(checked, 0, 'unchanged independent receipt cannot justify completion')
+    const done = await observe([save], [[fresh]], async () => { throw Error('no plan') })
+    assert.equal(done[0].name, 'done')
+    assert.equal(checked, 1)
   }
 })
