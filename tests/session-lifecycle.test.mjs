@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { planWithGoalCheck } from '../desktop/goal-check.mjs'
+import { summarizeStateForSpeech } from '../desktop/tts.mjs'
 import { Session, defaults } from '../src/session.mjs'
 import { parseResult } from '../src/actions.mjs'
 
@@ -48,3 +50,46 @@ for (const [goal, text] of [
     assert.deepEqual(session.memory, [])
   })
 }
+
+test('goal verification reaches the receipt without rewriting dispatched steps', async () => {
+  const session = create({
+    async plan(task, signal) {
+      await task.observeAfterInput(async () => 'sheet-' + task.rounds, String)
+      if (task.rounds === 1) return response({ name: 'click', x: 200, y: 400 })
+      return planWithGoalCheck({
+        task, signal, visibleState: { ocrRows: [['July selected']] },
+        verifier: { name: 'Fixture', decide: async () => ({ choice: 'complete', probability: 0.99 }) },
+        plan: signal => new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        }),
+      })
+    },
+    perform() {},
+  })
+  session.config.verifyGoal = true
+  await session.submit('Choose July in this table')
+  const { phase, progress } = session.state
+  assert.equal(phase, 'done')
+  assert.equal(progress.receipt.verification, 'verified')
+  assert.equal(progress.counts.verified, 0)
+  assert.equal(progress.counts.dispatched, 1)
+})
+
+test('a verified existing state needs no input and cannot verify a later task', async () => {
+  let already = true
+  const session = create({
+    async plan(task, signal) {
+      if (!already) return response({ name: 'done', text: 'OK' })
+      return planWithGoalCheck({ task, signal, localCompletion: true })
+    },
+    perform() { assert.fail('unexpected dispatch') },
+  })
+  await session.submit('Choose July')
+  assert.equal(session.state.progress.receipt.verification, 'verified')
+  assert.equal(session.state.progress.receipt.mode, 'receipt')
+  already = false
+  await session.submit('Open settings?')
+  assert.equal(session.state.progress.receipt.verification, 'unverified')
+  assert.match(session.memory.at(-1).result, /未核实/)
+  assert.equal(summarizeStateForSpeech(session.state, {lang: 'en'}), 'Check the result.')
+})

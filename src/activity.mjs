@@ -274,7 +274,7 @@ export function classifyReceipt({
       Boolean(rawAnswer) ||
       followUp === true ||
       replyKind === 'answer' ||
-      (!hasActions && Boolean(rawText) && !isPlainReceiptText(rawText) && !(dryRun && isPreviewText(rawText)))
+      (!hasActions && verified !== true && Boolean(rawText) && !isPlainReceiptText(rawText) && !(dryRun && isPreviewText(rawText)))
 
     if (isAnswer) {
       const full = rawAnswer || rawText

@@ -357,6 +357,16 @@ export function summarizeStateForSpeech(state, { lang = 'zh' } = {}) {
   const code = String(lang || 'zh').toLowerCase()
   const en = code.startsWith('en')
   const es = code.startsWith('es')
+  if (state.phase === 'done') {
+    const receipt = state.progress?.receipt
+    const pt = code.startsWith('pt')
+    if (state.dryRun || receipt?.verification === 'preview')
+      return pt ? 'Prévia concluída.' : es ? 'Vista previa lista.' : en ? 'Preview complete.' : '预演完成'
+    if (state.unverified || receipt?.unverified)
+      return pt ? 'Confira o resultado.' : es ? 'Comprueba el resultado.' : en ? 'Check the result.' : '请核对结果'
+    if (receipt?.mode === 'answer')
+      return pt ? 'Resposta pronta.' : es ? 'Respuesta lista.' : en ? 'Answer ready.' : '已回答'
+  }
   if (code.startsWith('pt')) {
     if (state.phase === 'review') {
       if (state.messageReview) return 'Confirme antes de enviar a mensagem.'

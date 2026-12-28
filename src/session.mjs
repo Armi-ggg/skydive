@@ -3142,8 +3142,9 @@ export class Session {
           }
         }
         const cleanDone = scrubAxText(a.text, task)
+        const goalVerified = Boolean(task.turn && task.verifiedTurn === task.turn)
         const ambiguousReceipt = cfg.desktop && !cfg.guide && !cfg.dryRun && !task.local &&
-          !task.workflow && !task.history.length && task.verifiedTurn !== task.turn &&
+          !task.workflow && !task.history.length && !goalVerified &&
           isPlainReceiptText(cleanDone)
         if (!cfg.dryRun) this.remember(task, ambiguousReceipt ? '未执行操作，结果未核实' : cleanDone)
         let canSaveWorkflow = false
@@ -3202,11 +3203,12 @@ export class Session {
             ...(a[modelText] && message === cleanDone ? { fromModel: true } : {}),
           })
         } else {
-          const suggest = canSaveWorkflow && task.turn && task.verifiedTurn === task.turn &&
+          const suggest = canSaveWorkflow && goalVerified &&
             !task.revisions && !task.live && !task.flow && !task.external && !cfg.guide &&
             (!cfg.desktop || (task.recordingApp && task.recordingApp === this.lastCompletedTask.appHint)) &&
             suggestWorkflow(this.workflowPatterns, this.lastCompletedTask)
           this.update('done', cleanDone, {
+            ...(goalVerified ? { verified: true } : {}),
             ...(ambiguousReceipt ? { unverified: true } : {}),
             ...(a[modelText] ? { fromModel: true } : {}),
             ...(canSaveWorkflow ? { canSaveWorkflow: true } : {}),
