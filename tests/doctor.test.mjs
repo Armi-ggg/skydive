@@ -330,6 +330,58 @@ test('doctor CLI -h and --help print usage and exit 0 without running checks or 
   }
 })
 
+test('runDoctor checks configured OCR language packs against installed Tesseract languages', async () => {
+  const run = (ocrLang, stdout) =>
+    runDoctor({
+      platform: 'linux',
+      nodeVersion: '22.14.0',
+      env: { DISPLAY: ':0' },
+      config: loadConfig('/missing', ocrLang ? { SKYDIVE_OCR_LANG: ocrLang } : {}),
+      exec: async (cmd, args) => {
+        assert.equal(cmd, 'tesseract')
+        assert.deepEqual(args, ['--list-langs'])
+        return { stdout }
+      },
+      checkVoice: () => true,
+    })
+
+  const missingZh = await run('eng+chi_sim', 'List of available languages in "/usr/share/tessdata/" (1):\neng\n')
+  const zhFix = missingZh.checks.find((c) => c.id === 'tesseract')
+  assert.equal(zhFix.status, 'warn')
+  assert.match(zhFix.fix, /chi_sim/)
+  assert.match(zhFix.fix, /SKYDIVE_OCR_LANG=eng\+chi_sim/)
+
+  const jpnOnly = await run('jpn', 'List of available languages in "/usr/share/tessdata/" (1):\njpn\n')
+  const jpnFix = jpnOnly.checks.find((c) => c.id === 'tesseract')
+  assert.equal(jpnFix.status, 'ok')
+  assert.equal(jpnFix.fix, '')
+  assert.equal(jpnOnly.ok, true)
+
+  const bothInstalled = await run('eng+chi_sim', 'List of available languages in "/usr/share/tessdata/" (2):\neng\nchi_sim\n')
+  const bothFix = bothInstalled.checks.find((c) => c.id === 'tesseract')
+  assert.equal(bothFix.status, 'ok')
+  assert.equal(bothFix.fix, '')
+
+  const defaultEng = await run(null, 'List of available languages in "/usr/share/tessdata/" (1):\nchi_sim\n')
+  const defaultFix = defaultEng.checks.find((c) => c.id === 'tesseract')
+  assert.equal(defaultFix.status, 'warn')
+  assert.match(defaultFix.fix, /eng \(English\)/)
+
+  const noBinary = await runDoctor({
+    platform: 'linux',
+    nodeVersion: '22.14.0',
+    env: { DISPLAY: ':0' },
+    config: loadConfig('/missing', { SKYDIVE_OCR_LANG: 'eng+chi_sim' }),
+    exec: async () => {
+      throw Error('ENOENT')
+    },
+    checkVoice: () => true,
+  })
+  const binaryFix = noBinary.checks.find((c) => c.id === 'tesseract')
+  assert.equal(binaryFix.status, 'warn')
+  assert.match(binaryFix.fix, /Install Tesseract/)
+})
+
 test('runDoctor reports optional offline TTS status across platforms without failing overall ok when missing', async () => {
   const macOk = await runDoctor({
     platform: 'darwin',

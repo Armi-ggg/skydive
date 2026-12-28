@@ -28,7 +28,12 @@ function checkNode(version = process.versions.node) {
   }
 }
 
-async function checkTesseract(exec, env, platform) {
+async function checkTesseract(exec, env, platform, ocrLang) {
+  const configured = String(ocrLang || 'eng')
+    .split('+')
+    .map((code) => code.trim())
+    .filter(Boolean)
+  const wanted = [...new Set(configured.length ? configured : ['eng'])]
   try {
     const { stdout } = await exec('tesseract', ['--list-langs'], {
       timeout: 3000,
@@ -39,18 +44,18 @@ async function checkTesseract(exec, env, platform) {
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter((s) => s && !s.startsWith('List of available'))
-    const hasEng = langs.includes('eng')
-    const hasZh = langs.includes('chi_sim')
+    const missing = wanted.filter((code) => !langs.includes(code))
+    const names = missing.map((code) => (code === 'eng' ? 'eng (English)' : code)).join(', ')
     return {
       id: 'tesseract',
       label: 'Local OCR (Tesseract)',
-      status: hasEng ? 'ok' : 'warn',
+      status: missing.length ? 'warn' : 'ok',
       detail: langs.length ? `langs: ${langs.slice(0, 6).join(', ')}${langs.length > 6 ? '…' : ''}` : 'installed',
-      fix: hasEng
-        ? hasZh
-          ? ''
-          : 'Optional: install chi_sim and set SKYDIVE_OCR_LANG=eng+chi_sim for Chinese OCR.'
-        : 'Install the English Tesseract language pack (eng).',
+      fix: missing.length
+        ? missing.includes('eng')
+          ? `Install the Tesseract language pack(s) ${names} for OCR.`
+          : `Optional: install the Tesseract language pack(s) ${names} and set SKYDIVE_OCR_LANG=${wanted.join('+')} for OCR.`
+        : '',
     }
   } catch {
     return {
@@ -337,7 +342,7 @@ export async function runDoctor({
     checkNode(nodeVersion),
     ...checkPlatformPermissions(platform, env, systemPreferences, arch),
     ...waylandChecks,
-    await checkTesseract(exec, env, platform),
+    await checkTesseract(exec, env, platform, config?.ocrLang),
     {
       id: 'speech',
       label: 'Offline Speech Pack',
