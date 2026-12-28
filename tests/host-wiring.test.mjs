@@ -1,3 +1,4 @@
+import { controlHandlers } from './helpers/control-handlers.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
@@ -627,8 +628,10 @@ test('28: desktop/main.mjs wires every IPC op from results/interfaces.md and imp
     'getModelEffortState',
     'resetLocalDualHealth',
   ]
+  const handlers = controlHandlers()
+  assert.equal(Object.getPrototypeOf(handlers), null)
   for (const op of requiredCases) {
-    assert.ok(mainSrc.includes(`case '${op}':`), `missing IPC handler case '${op}' in desktop/main.mjs`)
+    assert.equal(typeof handlers[op], 'function', 'missing IPC handler ' + op)
   }
   const requiredImports = [
     '../src/yield-policy.mjs',
