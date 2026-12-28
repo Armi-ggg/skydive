@@ -395,11 +395,12 @@ export function parseBackgroundSearchRequest(text, options = {}) {
 }
 
 export function tokenizeQuery(query) {
-  const normalized = String(query || '').trim().toLowerCase()
+  const normalized = String(query || '').trim().toLowerCase().normalize('NFC')
   if (!normalized) return []
   const tokens = new Set()
-  const latinMatches = normalized.match(/[a-z0-9][a-z0-9._+-]*/g) || []
-  for (const word of latinMatches) {
+  const latinMatches = normalized.match(/[\p{Script=Latin}\p{N}_][\p{Script=Latin}\p{M}\p{N}._+-]*/gu) || []
+  for (const match of latinMatches) {
+    const word = match.replace(/[.-]+$/, '')
     if (word.length >= 2 && !ENGLISH_STOP_WORDS.has(word)) {
       tokens.add(word)
     }
@@ -427,10 +428,10 @@ function normalizeSpace(text) {
 }
 
 function isEchoOnlyLine(line, normalizedQuery) {
-  const lower = line.toLowerCase()
+  const lower = line.toLowerCase().normalize('NFC')
   if (lower === normalizedQuery) return true
   const stripped = lower.replace(QUERY_ECHO_ONLY_PATTERN, '').replace(/^["'“”「」]|["'“”「」]$/g, '').trim()
-  return stripped === normalizedQuery || stripped === ''
+  return stripped === '' || stripped.replace(/[.-]+$/, '') === normalizedQuery.replace(/[.-]+$/, '')
 }
 
 function splitSubstantiveBlocks(text, normalizedQuery) {
@@ -447,15 +448,47 @@ function splitSubstantiveBlocks(text, normalizedQuery) {
   return blocks
 }
 
-function scoreTextAgainstTokens(text, tokens, normalizedQuery) {
-  const lower = String(text || '').toLowerCase()
-  if (!lower || !tokens.length) return { hits: 0, ratio: 0, exact: false }
-  let hits = 0
-  for (const token of tokens) {
-    if (lower.includes(token)) hits++
+const latinWordChar = /[\p{Script=Latin}\p{M}\p{N}_]/u
+
+function containsTerm(text, term) {
+  // Han queries use character n-grams; only the Latin/number edges need boundaries.
+  const left = latinWordChar.test(term[0] || '')
+  const right = latinWordChar.test(term.at(-1) || '')
+  for (let i = text.indexOf(term); i >= 0; i = text.indexOf(term, i + 1)) {
+    if ((!left || !latinWordChar.test(text[i - 1] || '')) &&
+        (!right || !latinWordChar.test(text[i + term.length] || ''))) return true
   }
-  const exact = normalizedQuery.length >= 2 && lower.includes(normalizedQuery)
-  return { hits, ratio: hits / tokens.length, exact }
+  return false
+}
+
+function scoreTextAgainstTokens(text, tokens, normalizedQuery) {
+  const lower = String(text || '').toLowerCase().normalize('NFC')
+  const matches = tokens.filter((token) => containsTerm(lower, token))
+  const exact = normalizedQuery.length >= 2 && containsTerm(lower, normalizedQuery)
+  return { hits: matches.length, ratio: tokens.length ? matches.length / tokens.length : 0, exact, matches }
+}
+
+function noticeText(snapshot) {
+  // Only ignore a quoted example explicitly described by an explanatory
+  // clause. "Error: “Login required”" and standalone prompts must still
+  // block; titles, headings and DOM signals are never altered.
+  const body = String(snapshot.text || '').split(/\r?\n/).map((line) =>
+    line.replace(/“[^”\n]{1,120}”|"[^"\n]{1,120}"|‘[^’\n]{1,120}’/g, (quote, at) => {
+      const prefix = line.slice(Math.max(0, at - 160), at)
+      const suffix = line.slice(at + quote.length)
+      // The subject must be the document itself, not its live search.
+      // "Shows" alone can report the current state, so require an
+      // explicit example marker for that verb.
+      const discussesNotice = /\b(?:docs|documentation|guide|manual|tutorial|guidelines)\s+(?:describes?|explains?|illustrates?)\s+(?:(?:the|an?)\s+)?(?:(?:message|error|example|label)\s+)?$/i
+      const showsExample = /\b(?:docs|documentation|guide|manual|tutorial|guidelines)\s+shows?\s+(?:(?:the|an?)\s+)?(?:(?:message|error|label)\s+)?$/i
+      const labelsExample = /\b(?:docs|documentation|guide|manual|tutorial|guidelines)\s+shows?\s+(?:the|an)\s+example\s+$/i
+      const explicitExample = /^\s+as an example\b/i.test(suffix)
+      const prescribesNotice = /\bshould\s+(?:show|display|use)\s+(?:(?:the|an?)\s+)?(?:message|error|label)\s+$/i
+      return discussesNotice.test(prefix) || labelsExample.test(prefix) || (showsExample.test(prefix) && explicitExample) ||
+        prescribesNotice.test(prefix)
+        ? '' : quote
+    })).join('\n')
+  return [snapshot.title || '', ...(snapshot.headings || []), body].join('\n')
 }
 
 export function selectFollowUpLink(snapshot, request, policy) {
@@ -463,7 +496,7 @@ export function selectFollowUpLink(snapshot, request, policy) {
   const currentUrl = URL.parse(snapshot.url || '')
   const currentCanonical = currentUrl ? currentUrl.origin + currentUrl.pathname + currentUrl.search : ''
   const tokens = tokenizeQuery(request?.query)
-  const normalizedQuery = normalizeSpace(request?.query).toLowerCase()
+  const normalizedQuery = normalizeSpace(request?.query).toLowerCase().normalize('NFC')
   let best = null
   for (const link of snapshot.links) {
     if (!link || typeof link.href !== 'string') continue
@@ -607,7 +640,8 @@ export function verifyBackgroundSnapshot(snapshot, request, networkState = {}) {
     }
   }
 
-  if (snapshot.signals?.hasPasswordInput || snapshot.signals?.hasLoginForm || LOGIN_WALL_PATTERN.test(fullText)) {
+  const notices = noticeText(snapshot)
+  if (snapshot.signals?.hasPasswordInput || snapshot.signals?.hasLoginForm || LOGIN_WALL_PATTERN.test(notices)) {
     return {
       ...base,
       status: 'blocked',
@@ -618,7 +652,13 @@ export function verifyBackgroundSnapshot(snapshot, request, networkState = {}) {
     }
   }
 
-  if (snapshot.signals?.hasNoResultsCue || NO_RESULTS_PATTERN.test(fullText)) {
+  // A quoted login notice can be reported as text already read, never as
+  // permission to navigate further or submit a search form.
+  if (LOGIN_WALL_PATTERN.test(fullText)) base.stopAfterSnapshot = true
+
+  // Keep the existing empty-results vocabulary; only explanatory quoted
+  // examples are omitted, not direct text notices or structured signals.
+  if (snapshot.signals?.hasNoResultsCue || NO_RESULTS_PATTERN.test(notices)) {
     return {
       ...base,
       status: 'no_results',
@@ -629,7 +669,7 @@ export function verifyBackgroundSnapshot(snapshot, request, networkState = {}) {
     }
   }
 
-  const normalizedQuery = normalizeSpace(query).toLowerCase()
+  const normalizedQuery = normalizeSpace(query).toLowerCase().normalize('NFC')
   const tokens = tokenizeQuery(query)
   const blocks = splitSubstantiveBlocks(snapshot.text, normalizedQuery)
 
@@ -638,13 +678,7 @@ export function verifyBackgroundSnapshot(snapshot, request, networkState = {}) {
     .filter((item) => item.hits > 0)
     .sort((a, b) => Number(b.exact) - Number(a.exact) || b.hits - a.hits || b.block.length - a.block.length)
 
-  const matchedTokenSet = new Set()
-  for (const item of scoredBlocks) {
-    const lower = item.block.toLowerCase()
-    for (const token of tokens) {
-      if (lower.includes(token)) matchedTokenSet.add(token)
-    }
-  }
+  const matchedTokenSet = new Set(scoredBlocks.flatMap((item) => item.matches))
 
   const requiredDistinct = tokens.length <= 2 ? tokens.length : Math.ceil(tokens.length * 0.6)
   const hasStrongBlock = scoredBlocks.some(
