@@ -45,6 +45,7 @@ import { createTaskProgress, oscillatingScroll, planStableBatch } from './task-p
 import { browserAddress, quickPlan, withdrawnAddress } from './fast.mjs'
 import { formatFollowUpRevision, validateFollowUpDecision } from './follow-up.mjs'
 import { normalizeBackgroundSearchRequest, parseBackgroundSearchRequest } from './background-browser.mjs'
+import { compactHistoryMilestones, normalizeRevisions } from './context-compaction.mjs'
 import { planLocal, withdrawnCommand as withdrawn } from './local.mjs'
 import {
   emptySessionMemory, normalizeSessionMemory, projectCheckpoint, setSessionCheckpoint,
@@ -703,6 +704,7 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
     ...(task.attachment && summaryAccess(task.attachment, config)),
     memory: memory.slice(),
     ...(restoredHistory ? { restoredHistory } : {}),
+    ...(task.compactedMilestones?.length ? { compactedMilestones: task.compactedMilestones.slice() } : {}),
     unchanged: (hash) => before != null && hash === before,
     onGoalVerified: () => {
       signal.throwIfAborted()
@@ -2185,7 +2187,7 @@ export class Session {
       if (!canRevise) return this.stop('请在原窗口修改进行中的任务，或输入完整要求')
       prev.awaitingRevision = false
       goal = prev.goal
-      revisions = [...(prev.revisions ?? []), correction]
+      revisions = normalizeRevisions([...(prev.revisions ?? []), correction])
       if (JSON.stringify(modelGoal(goal, revisions)).length > 2500)
         return this.stop('改口后的任务太长，请重新输入完整要求')
       if (prev.restoredPending) {
@@ -2244,6 +2246,14 @@ export class Session {
         ? browserAddress(goal)
         : null
     const carriedHistory = revisions ? prev.history.slice(-MAX_CARRIED_HISTORY) : []
+    const carriedMilestones = revisions
+      ? compactHistoryMilestones({
+          history: prev.history,
+          priorMilestones: prev.compactedMilestones,
+          keepRecent: MAX_CARRIED_HISTORY,
+          stepOffset: Math.max(0, (prev.spentSteps ?? prev.history.length) - prev.history.length),
+        })
+      : []
     const carriedSteps = revisions && prev.recordedSteps ? prev.recordedSteps.slice(-MAX_CARRIED_HISTORY) : []
     const carriedSettled = revisions ? (prev.settledRounds ?? 0) : 0
     const carriedRounds = revisions && prev.history.length > 0 ? prev.rounds : 0
@@ -2289,6 +2299,7 @@ export class Session {
       ...(walkthrough && { walkthrough: true, completedSteps: [] }),
       ...(live && { live, liveSource: live.provider || 'gemini-live' }),
       history: carriedHistory,
+      ...(carriedMilestones.length ? { compactedMilestones: carriedMilestones } : {}),
       recordedSteps: carriedSteps,
       pending: [],
       rounds: carriedRounds,

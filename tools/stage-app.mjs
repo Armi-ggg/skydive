@@ -160,6 +160,7 @@ const sources = {
     'background-browser.mjs',
     'calendar-draft.mjs',
     'canvas-state.mjs',
+    'context-compaction.mjs',
     'fast.mjs',
     'follow-up.mjs',
     'instant-math.mjs',
