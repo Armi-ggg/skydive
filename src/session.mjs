@@ -379,6 +379,22 @@ function claimedAction(goal, answer) {
 // including interior points, without putting raw coordinates in the UI.
 const repeatKey = (a) => a.name === 'draw' ? JSON.stringify(a.points) : describe(a)
 
+// A drag that repeats an earlier identical drag is usually the model drawing a stroke again that is already there.
+// Returns the history index of the earlier drag, or -1. An undo/delete key in between clears the flag (redraw after
+// undo is legitimate); the caller lets an explicit review field through. Coordinate equality only — app-agnostic.
+const DUP_DRAG_WINDOW = 24
+export function repeatedDrag(history, a) {
+  if (!Array.isArray(history) || a?.name !== 'drag') return -1
+  if (![a.x, a.y, a.x2, a.y2].every(Number.isFinite)) return -1
+  const started = Math.max(0, history.length - DUP_DRAG_WINDOW)
+  for (let i = history.length - 1; i >= started; i--) {
+    const b = history[i]
+    if (b?.name === 'key' && /^(primary\+z|ctrl\+z|primary\+y|delete|backspace)$/i.test(String(b.key || ''))) return -1
+    if (b?.name === 'drag' && b.x === a.x && b.y === a.y && b.x2 === a.x2 && b.y2 === a.y2) return i
+  }
+  return -1
+}
+
 function checkModelStep(task, a, config) {
   if (a.name === 'done') {
     const acted = task.history.some(isInput)
@@ -410,16 +426,24 @@ function checkModelStep(task, a, config) {
   const frameChanged = task.before != null && task.frame != null && task.frame !== task.before
   const repeatedClickOrType =
     repeatedInput(task.history, a, task.focus, task.pending, frameChanged) && !canRepeatClick(task, a, config)
-  if (repeatedNonClick || repeatedClickOrType) {
+  // A drag equal to an earlier drag: one validation round with feedback; an explicit review field lets the drag through.
+  const dragRepeat = a.name === 'drag' && !a.review ? repeatedDrag(task.history, a) : -1
+  if (repeatedNonClick || repeatedClickOrType || dragRepeat >= 0) {
     const fallbackError = Error('检测到连续重复的动作，请接管或换个说法')
     if (canRecoverValidation(task, config) && !a[ocrTarget] && !isAxClick(a)) {
-      const reason = clicks.has(a.name)
-        ? repeatedClickFeedback(task, a, config)
-        : a.name === 'type'
-          ? 'This text was already typed in the previous step. Check the current screen and move to the next unsatisfied step, or return done if finished.'
-          : scrollLoop
-            ? 'You have been scrolling back and forth without acting. Check earlierActionsSummary and completedActions notes for completed items, then act directly on the next visible unprocessed item or return done.'
-            : 'This action repeats previous steps. Re-read the current screen and choose a different action or control.'
+      const reason = dragRepeat >= 0
+        ? 'This drag (' +
+          describe(a) +
+          ') is exactly the same as the drag you already made at step ' +
+          (dragRepeat + 1) +
+          ', and that one succeeded. Look at the latest screenshot first: if that stroke or object is already there, do NOT draw it again — continue with the next part. Repeat it only if the earlier drag really had no effect, and say why in a "review" field.'
+        : clicks.has(a.name)
+          ? repeatedClickFeedback(task, a, config)
+          : a.name === 'type'
+            ? 'This text was already typed in the previous step. Check the current screen and move to the next unsatisfied step, or return done if finished.'
+            : scrollLoop
+              ? 'You have been scrolling back and forth without acting. Check earlierActionsSummary and completedActions notes for completed items, then act directly on the next visible unprocessed item or return done.'
+              : 'This action repeats previous steps. Re-read the current screen and choose a different action or control.'
       throw new StalePlan('validation', {
         data: { rejectedAction: describe(a), reason },
         fallbackError,
