@@ -588,17 +588,19 @@ export function extractScreenEvents(previous, current, { delta = null, minConfid
           detail: { screen: cleanText(current.screen, 64) || null },
         }),
       )
-    } else if (delta?.kind === 'delta') {
+    } else if (delta?.kind === 'delta' || delta?.kind === 'full' || current.frameKey !== previous.frameKey) {
       events.push(
         makeEvent(current, {
           kind: 'page_change',
           action: 'visual_delta',
-          summary: `Unclassified visual change (${delta.rects.length} region${delta.rects.length === 1 ? '' : 's'})`,
+          summary: delta?.kind === 'delta'
+            ? `Unclassified visual change (${delta.rects.length} region${delta.rects.length === 1 ? '' : 's'})`
+            : 'Visual change or missing baseline',
           sources: ['frame'],
           confidence: 0.45,
           changedBbox: frameBbox,
           requiresFreshFrame: true,
-          detail: { rectCount: delta.rects.length },
+          detail: { rectCount: delta?.rects.length ?? 0 },
         }),
       )
     }
