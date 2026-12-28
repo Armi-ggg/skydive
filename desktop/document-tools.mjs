@@ -557,23 +557,78 @@ async function extractArchiveSafe(archiveFile, destDir, { python, exec = execFil
 }
 
 function atomicSwapDirectory(stagedDir, targetDir, backupDir, swap = renameSync) {
-  if (!lstatSync(targetDir, { throwIfNoEntry: false })) {
-    swap(stagedDir, targetDir)
-    return
+  const staged = lstatSync(stagedDir)
+  const previous = lstatSync(targetDir, { throwIfNoEntry: false })
+  const hasBackup = Boolean(previous)
+  const restoreError = (cause) => new DocumentServiceError(
+    'ROLLBACK_FAILED',
+    hasBackup ? `无法恢复旧运行环境，备份位于 ${backupDir}` : '无法清理未通过验证的新运行环境',
+    { cause: String(cause) },
+  )
+  function assertBackup() {
+    if (!hasBackup) return
+    try {
+      const current = lstatSync(backupDir, { throwIfNoEntry: false })
+      if (!current || current.dev !== previous.dev || current.ino !== previous.ino) {
+        throw Error('运行环境备份已更改或丢失')
+      }
+    } catch (cause) {
+      throw new DocumentServiceError(
+        'ROLLBACK_FAILED',
+        `运行环境备份已更改或丢失，暂存目录保留在 ${dirname(backupDir)}，请手动恢复`,
+        { cause: String(cause) },
+      )
+    }
   }
-  swap(targetDir, backupDir)
+
+  if (hasBackup) swap(targetDir, backupDir)
   try {
     swap(stagedDir, targetDir)
   } catch (error) {
-    try {
-      if (lstatSync(targetDir, { throwIfNoEntry: false })) throw error
-      swap(backupDir, targetDir)
-    } catch (cause) {
-      throw new DocumentServiceError('ROLLBACK_FAILED', `无法恢复旧运行环境，备份位于 ${backupDir}`, { cause: String(cause) })
+    if (hasBackup) {
+      assertBackup()
+      try {
+        if (lstatSync(targetDir, { throwIfNoEntry: false })) throw error
+        swap(backupDir, targetDir)
+      } catch (cause) {
+        throw restoreError(cause)
+      }
     }
     throw error
   }
-  rmSync(backupDir, { recursive: true, force: true })
+
+  // The final-path probe is asynchronous. Never move a different directory
+  // into or out of the runtime location if it changed while probing.
+  function assertCandidate() {
+    try {
+      const current = lstatSync(targetDir, { throwIfNoEntry: false })
+      if (!current?.isDirectory() || current.dev !== staged.dev || current.ino !== staged.ino) {
+        throw Error('运行环境目录已更改')
+      }
+    } catch (cause) {
+      throw restoreError(cause)
+    }
+  }
+
+  return {
+    commit() {
+      assertBackup()
+      assertCandidate()
+      if (hasBackup) rmSync(backupDir, { recursive: true, force: true })
+    },
+    rollback() {
+      assertBackup()
+      assertCandidate()
+      try {
+        swap(targetDir, stagedDir)
+        assertBackup()
+        if (hasBackup) swap(backupDir, targetDir)
+      } catch (cause) {
+        if (cause?.code === 'ROLLBACK_FAILED') throw cause
+        throw restoreError(cause)
+      }
+    },
+  }
 }
 
 export async function installDocumentRuntime({
@@ -623,6 +678,7 @@ export async function installDocumentRuntime({
   const stagedRoot = join(tempRoot, 'runtime')
   const backupRoot = join(tempRoot, 'backup')
   mkdirSync(stagedRoot, { recursive: true })
+  let preserveStaging = false
 
   try {
     let sourceKind = 'online'
@@ -724,21 +780,39 @@ export async function installDocumentRuntime({
     })
 
     onProgress?.({ stage: 'commit', message: '启用文档运行环境…' })
-    atomicSwapDirectory(stagedRoot, paths.rootDir, backupRoot, swap)
+    const replacement = atomicSwapDirectory(stagedRoot, paths.rootDir, backupRoot, swap)
 
-    const status = await inspectDocumentRuntime({
-      home: paths.rootDir,
-      env,
-      platform,
-      manifestPath,
-      modulesDir,
-      runnerPath,
-      exec,
-      signal,
-    })
+    let status
+    try {
+      // Probe the relocated interpreter before discarding the previous venv.
+      status = await inspectDocumentRuntime({
+        home: paths.rootDir,
+        env,
+        platform,
+        manifestPath,
+        modulesDir,
+        runnerPath,
+        exec,
+        signal,
+      })
+      if (signal?.aborted) throw new DocumentServiceError('CANCELLED', '安装已取消')
+      if (!status.installed || !status.available || status.status !== 'ready') {
+        const reason = status.error || status.missingPackages.join(', ') || status.status
+        throw new DocumentServiceError('PROBE_FAILED', `文档运行环境安装验证失败: ${reason}`)
+      }
+    } catch (error) {
+      replacement.rollback()
+      throw error
+    }
+    replacement.commit()
     return { installed: true, dir: paths.rootDir, source: sourceKind, archiveSha256, status }
+  } catch (error) {
+    // A missing backup may have been moved elsewhere within the staging dir.
+    // Do not clean up potential recovery data after an unsafe/failed rollback.
+    preserveStaging = error?.code === 'ROLLBACK_FAILED'
+    throw error
   } finally {
-    if (!lstatSync(backupRoot, { throwIfNoEntry: false })) {
+    if (!preserveStaging && !lstatSync(backupRoot, { throwIfNoEntry: false })) {
       rmSync(tempRoot, { recursive: true, force: true })
     }
   }
