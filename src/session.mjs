@@ -789,6 +789,7 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
     !task.flow &&
     !task.workflow &&
     turn?.watcher?.isStable?.() &&
+    typeof turn.watcher.verifyBatch === 'function' &&
     rawValidated.length > 1
   ) {
     const stable = planStableBatch(rawValidated, {
@@ -813,6 +814,7 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
       uncertain: Boolean(task.progress?.uncertain),
     })
     if (stable?.merged && stable.actions?.length > 1) {
+      turn.verifyBatch = turn.watcher.verifyBatch
       next = modelBatch(stable.actions, false, before, frame, unchangedTurn)
       if (before != null && (frame == null || (frame === before && !unchangedTurn)) && next.some(isInput))
         throw Error('未观察到界面变化，无法确认操作结果，请检查屏幕')
@@ -2921,10 +2923,9 @@ export class Session {
             round: task.rounds,
             focus: task.focus,
             frameHash: task.frame,
-            url: task.pageUrl,
-            redirected: task.pageRedirected,
+            // Desktop capture has no authoritative navigation events.
+            // Save receipts are checked against scoped OCR in goal-check.
             visibleChanged,
-            ocrRows: task.latestOcrRows,
             generation: task.progress.generation,
           })
           if (obsVerdict?.status === 'verified' && obsVerdict.skipAction) {
@@ -3547,6 +3548,11 @@ export class Session {
           if (task.flow?.hold) await task.flow.wait(signal, true)
           signal.throwIfAborted()
           const epoch = task.voiceEpoch
+          if (task.turn?.verifyBatch && isInput(a)) {
+            const checked = await untilAbort(task.turn.verifyBatch(a), signal)
+            signal.throwIfAborted()
+            if (!checked?.ok) throw new StalePlan(checked?.reason || 'capture')
+          }
           if (needsRevalidate) {
             if (axClick && (task.evidence == null || typeof this.host.revalidatePlan !== 'function')) {
               throw Error('缺少目标复检证据，已取消点击')
@@ -3728,7 +3734,6 @@ export class Session {
           ? task.progress.markDispatched(a, {
               focus,
               frameHash: task.frame,
-              beforeOcrRows: task.latestOcrRows,
               generation: task.progress.generation,
             })
           : null

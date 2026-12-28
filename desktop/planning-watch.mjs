@@ -182,8 +182,13 @@ export function watchPlanning({
     if (active.aborted || !stable) return { ok: false, reason: 'aborted' }
     if (flight) await flight
     if (active.aborted || !stable) return { ok: false, reason: 'aborted' }
+    return verifyBatch(candidate, stepOptions, active)
+  }
+  // Stop polling before our first input changes the screen. On-demand
+  // checks still belong to the planning turn, including its abort signal.
+  function verifyBatch(candidate, stepOptions = {}, owner = signal) {
     return verifyBatchStep({
-      signal: active,
+      signal: owner,
       read,
       focus,
       initialFocus,
@@ -198,5 +203,5 @@ export function watchPlanning({
   signal.addEventListener('abort', stop, { once: true })
   if (signal.aborted) stop()
   else schedule()
-  return { stop, check, isStable, verifyStep }
+  return { stop, check, isStable, verifyStep, verifyBatch }
 }

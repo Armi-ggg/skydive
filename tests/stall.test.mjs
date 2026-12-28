@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import {
   createTaskProgress,
-  executeStableBatch,
   extractSaveReceipts,
   isSaveAction,
   oscillatingScroll,
@@ -511,7 +510,50 @@ test('planStableBatch merges only approved, mutually independent, low-risk steps
   )
 })
 
-test('executeStableBatch verifies every input against real visual evidence and replans immediately on modal, occlusion, focus switch, abort, or timeout', async () => {
+// Drive the real executor. Only supply plans, window identity and screen samples.
+async function runForm({ batch, signal, initialFocus, focus, verifyStep, perform }) {
+  const actions = batch.actions ?? batch
+  const executed = []
+  const checks = []
+  const invalidated = []
+  let plans = 0
+  const session = new Session({
+    focusToken: focus,
+    async plan(task) {
+      plans++
+      await task.observeAfterInput(async () => 'frame-' + plans, String)
+      if (plans > 1) return [{ name: 'done', text: 'Form inspected' }]
+      task.watchFrame('form')
+      return actions
+    },
+    watchPlanning(options) {
+      assert.equal(options.initialFocus, initialFocus)
+      return {
+        isStable: () => true,
+        stop() {},
+        async check() {},
+        async verifyBatch(step) {
+          const result = await verifyStep(step, options)
+          checks.push(result)
+          return result
+        },
+      }
+    },
+    timing(event) {
+      if (event.startsWith('invalidated')) invalidated.push(event.slice('invalidated'.length))
+    },
+    async perform(step) {
+      await perform(step)
+      executed.push(step)
+    },
+  }, () => {})
+  session.config = { ...defaults, desktop: true, mode: 'vision', brain: 'single', quick: false, askPolicy: 'turbo' }
+  signal.addEventListener('abort', () => session.stop('escape'), { once: true })
+  await session.submit('Fill the form')
+  return { state: session.state, executed, checks, invalidated, plans, progress: session.task?.progress }
+}
+
+test('runForm verifies every input against real visual evidence and replans immediately on modal, occlusion, focus switch, abort, or timeout', async () => {
   const fields = scenarios.stableFormBatch.fields
   const clickTypePlan = fields.flatMap((f) => [
     { name: 'click', x: f.x, y: f.y },
@@ -538,13 +580,14 @@ test('executeStableBatch verifies every input against real visual evidence and r
     intervalMs: 5000,
   })
   assert.equal(watcher.isStable(), true)
+  watcher.stop()
 
-  const runOk = await executeStableBatch({
+  const runOk = await runForm({
     batch: planned,
     signal: ctrl.signal,
     initialFocus: 'browser:form',
     focus: () => 'browser:form',
-    verifyStep: (a) => watcher.verifyStep(a),
+    verifyStep: (a) => watcher.verifyBatch(a),
     perform: async (a) => {
       performed.push(a)
       if (a.name === 'type') {
@@ -556,17 +599,17 @@ test('executeStableBatch verifies every input against real visual evidence and r
       }
     },
   })
-  watcher.stop()
-  assert.equal(runOk.status, 'completed')
+  ctrl.abort()
+  assert.equal((await watcher.verifyBatch(clickTypePlan[0])).reason, 'aborted')
+  assert.equal(runOk.state.phase, 'done', runOk.state.text)
   assert.equal(runOk.executed.length, 8)
-  assert.equal(runOk.verifiedCount, 8)
+  assert.equal(runOk.checks.filter(c => c.ok).length, 8)
   assert.equal(performed.length, 8)
 
   // 2. Modal popup after field 1 -> immediately replans before field 2 click, 0 wrong actions!
   let modalFrame = baseline
   const modalExecuted = []
-  const replans = []
-  const runModal = await executeStableBatch({
+  const runModal = await runForm({
     batch: planned,
     signal: new AbortController().signal,
     initialFocus: 'browser:form',
@@ -586,17 +629,16 @@ test('executeStableBatch verifies every input against real visual evidence and r
         modalFrame = paintFormScene({ filled: [0], modal: true })
       }
     },
-    onReplan: (info) => replans.push(info),
   })
-  assert.equal(runModal.status, 'replan')
-  assert.equal(runModal.reason, 'body')
+  assert.equal(runModal.plans, 2)
+  assert.deepEqual(runModal.invalidated, ['body'])
   assert.equal(modalExecuted.length, 2)
-  assert.equal(runModal.remaining.length, 6)
-  assert.equal(replans.length, 1)
+  assert.equal(planned.actions.length - runModal.executed.length, 6)
+  assert.equal(runModal.checks.length, 3)
 
   // 3. Target occlusion covering field 2 -> replans before clicking field 2!
   let coverFrame = baseline
-  const coverRun = await executeStableBatch({
+  const coverRun = await runForm({
     batch: planned,
     signal: new AbortController().signal,
     initialFocus: 'browser:form',
@@ -616,14 +658,14 @@ test('executeStableBatch verifies every input against real visual evidence and r
       }
     },
   })
-  assert.equal(coverRun.status, 'replan')
-  assert.equal(coverRun.reason, 'target')
+  assert.equal(coverRun.plans, 2)
+  assert.equal(coverRun.invalidated[0], 'target')
   assert.equal(coverRun.executed.length, 2)
 
-  // 4. Focus switch before step 3 -> replans with reason 'focus' without reading another window.
+  // 4. A focus switch before step 3 pauses without reading the new window.
   let activeFocus = 'browser:form'
   let readsAfterSwitch = 0
-  const focusRun = await executeStableBatch({
+  const focusRun = await runForm({
     batch: planned,
     signal: new AbortController().signal,
     initialFocus: 'browser:form',
@@ -644,18 +686,16 @@ test('executeStableBatch verifies every input against real visual evidence and r
       if (a.name === 'type' && a.text === fields[0].text) activeFocus = 'app:other'
     },
   })
-  assert.equal(focusRun.status, 'replan')
-  assert.equal(focusRun.reason, 'focus')
+  assert.equal(focusRun.state.phase, 'paused', focusRun.state.text)
+  assert.equal(focusRun.executed.length, 2)
   assert.equal(readsAfterSwitch, 0)
 
   // 5. Post-dispatch timeout during batch halts immediately and marks uncertain without replaying.
-  const prog = createTaskProgress()
-  const timeoutRun = await executeStableBatch({
+  const timeoutRun = await runForm({
     batch: planned,
     signal: new AbortController().signal,
     initialFocus: 'browser:form',
     focus: () => 'browser:form',
-    progress: prog,
     verifyStep: async () => ({ ok: true }),
     perform: async (a) => {
       if (a.name === 'type' && a.text === fields[0].text) {
@@ -665,8 +705,9 @@ test('executeStableBatch verifies every input against real visual evidence and r
       }
     },
   })
-  assert.equal(timeoutRun.status, 'uncertain')
+  assert.equal(timeoutRun.state.phase, 'paused')
   assert.equal(timeoutRun.executed.length, 1)
+  const prog = timeoutRun.progress
   assert.ok(prog.uncertain)
   assert.equal(prog.evaluateProposal([{ name: 'type', text: fields[0].text }]).status, 'pause')
 
@@ -695,22 +736,15 @@ test('verifyBatchStep handles capture timeout cleanly and Session takeover/resum
   hanging.resolve(baseline)
   t.mock.timers.reset()
 
-  // 2. Real Session + createTaskProgress: Stage 2 stall pauses cleanly via Session.takeOver and resumes after fix.
-  const progress = createTaskProgress()
+  // 2. The session itself pauses repeated clicks until the user fixes the blocker.
   const executed = []
   let fixed = false
-  let session
-  session = new Session(
+  const session = new Session(
     {
       focusToken: () => 'app:settings',
       async plan(task) {
         const frame = fixed ? 'fixed-frame' : 'stuck-frame'
         await task.observeAfterInput(async () => frame, String)
-        progress.recordObservation({
-          focus: 'app:settings',
-          frameHash: frame,
-          visibleChanged: fixed,
-        })
         if (fixed) return [{ name: 'done', text: '已恢复并完成' }]
         const proposals = [
           { name: 'click', x: 500, y: 300 },
@@ -718,29 +752,10 @@ test('verifyBatchStep handles capture timeout cleanly and Session takeover/resum
           { name: 'click', x: 494, y: 312 },
         ]
         const next = proposals[Math.min(task.rounds - 1, proposals.length - 1)]
-        const verdict = progress.evaluateProposal([next], {
-          focus: 'app:settings',
-          frameHash: frame,
-          visibleChanged: false,
-        })
-        if (verdict.status === 'suggest') {
-          // Simulate planner ignoring the first suggestion and proposing another micro-adjusted click.
-          const ignored = progress.evaluateProposal([proposals[2]], {
-            focus: 'app:settings',
-            frameHash: frame,
-            visibleChanged: false,
-          })
-          if (ignored.status === 'pause') {
-            session.takeOver(ignored.message)
-            return [{ name: 'wait', ms: 50 }]
-          }
-        }
         return [next]
       },
       perform(a) {
-        const entry = progress.markDispatched(a, { focus: 'app:settings', frameHash: 'stuck-frame' })
         executed.push(a)
-        progress.confirmDispatched(entry)
       },
     },
     () => {},
@@ -757,10 +772,10 @@ test('verifyBatchStep handles capture timeout cleanly and Session takeover/resum
   assert.equal(session.state.phase, 'done')
   assert.equal(session.state.text, '已恢复并完成')
 
-  // 3. Esc / AbortController immediately stops executeStableBatch before remaining steps.
+  // 3. Esc / AbortController immediately stops runForm before remaining steps.
   const esc = new AbortController()
   const escSteps = []
-  const batchRes = await executeStableBatch({
+  const batchRes = await runForm({
     batch: [
       { name: 'click', x: 220, y: 220 },
       { name: 'click', x: 720, y: 220 },
@@ -774,9 +789,9 @@ test('verifyBatchStep handles capture timeout cleanly and Session takeover/resum
       esc.abort('escape')
     },
   })
-  assert.equal(batchRes.status, 'aborted')
+  assert.equal(batchRes.state.phase, 'idle', batchRes.state.text)
   assert.equal(escSteps.length, 1)
-  assert.equal(batchRes.remaining.length, 1)
+  assert.equal(batchRes.checks.length, 1)
 })
 
 test('reproducible benchmark comparison: baseline single-interaction vs stable-batch + stall protection under identical fixtures and authorization', async () => {
@@ -831,7 +846,6 @@ test('reproducible benchmark comparison: baseline single-interaction vs stable-b
 
   // B. New path (stable-page independent low-risk batching + per-input re-verification).
   const newWallStart = performance.now()
-  let newRequests = 1
   let newSimMs = cfg.simulatedModelLatencyMs
   let newFirstActionMs = 0
   let newWrongActions = 0
@@ -841,7 +855,7 @@ test('reproducible benchmark comparison: baseline single-interaction vs stable-b
   let newFrame = baselineImg
 
   const planned = planStableBatch(formActions, { pageStable: true, approved: true })
-  const batchResult = await executeStableBatch({
+  const batchResult = await runForm({
     batch: planned,
     signal: new AbortController().signal,
     initialFocus: cfg.focus,
@@ -871,6 +885,7 @@ test('reproducible benchmark comparison: baseline single-interaction vs stable-b
       }
     },
   })
+  const newRequests = batchResult.plans - 1 // final observation is shared by both paths
   const newRealMs = Number((performance.now() - newWallStart).toFixed(2))
 
   // C. Stuck micro-adjust + A/B loop benchmark (without vs with cross-turn stall protection, 10-round cap).
@@ -896,7 +911,7 @@ test('reproducible benchmark comparison: baseline single-interaction vs stable-b
     stallProg.recordObservation({ focus: stallFocus, frameHash, visibleChanged: false })
   }
 
-  assert.equal(batchResult.status, 'completed')
+  assert.equal(batchResult.state.phase, 'done', batchResult.state.text)
   assert.equal(baseRequests, 4)
   assert.equal(newRequests, 1)
   assert.equal(baseWrongActions, 0)
