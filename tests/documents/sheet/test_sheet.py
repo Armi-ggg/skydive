@@ -918,6 +918,51 @@ class SheetToolTests(unittest.TestCase):
           self.assertEqual(result['preview']['rows'], [['João', f'a; "é"{sep}b']])
           self.assertEqual(src.read_bytes(), original)
 
+  def test_csv_delimiter_detection_recovers_from_a_truncated_sample_row(self):
+    long_note = 'x' * 4100
+    for delimiter in (';', '|', ','):
+      for newline in ('\n', '\r\n', '\r'):
+        with self.subTest(delimiter=delimiter, newline=repr(newline)), tempfile.TemporaryDirectory() as tmp:
+          src, out = Path(tmp) / 'data.csv', Path(tmp) / 'sorted.csv'
+          original = newline.join([
+            delimiter.join(('Note', 'Amount')),
+            delimiter.join(('short', '20')),
+            delimiter.join((long_note, '10')),
+            '',
+          ]).encode('utf-8')
+          src.write_bytes(original)
+
+          preview = sheet.run('inspect', [src], None, {})['preview']
+          self.assertEqual(preview['delimiter'], delimiter)
+          self.assertEqual(preview['headers'], ['Note', 'Amount'])
+          self.assertEqual(preview['rows'], [['short', '20'], [long_note, '10']])
+
+          sheet.run('sort', [src], out, {'column': 'Amount'})
+          with out.open(encoding='utf-8', newline='') as handle:
+            self.assertEqual(list(csv.reader(handle, delimiter=delimiter)), [
+              ['Note', 'Amount'], [long_note, '10'], ['short', '20'],
+            ])
+          self.assertEqual(src.read_bytes(), original)
+
+  def test_csv_delimiter_retry_keeps_commas_across_quoted_newlines(self):
+    note = 'one; two\n' + 'x' * 4100
+    with tempfile.TemporaryDirectory() as tmp:
+      src, out = Path(tmp) / 'data.csv', Path(tmp) / 'sorted.csv'
+      # The semicolon in the tag makes the wrong delimiter look consistent by column count alone.
+      src.write_bytes(f'Notes; details,Tag\n"{note}",red;blue\nshort,green\n'.encode('utf-8'))
+      preview = sheet.run('inspect', [src], None, {})['preview']
+      self.assertEqual(preview['headers'], ['Notes; details', 'Tag'])
+      sheet.run('sort', [src], out, {'column': 'Tag'})
+      with out.open(encoding='utf-8', newline='') as handle:
+        self.assertEqual(list(csv.reader(handle)), [['Notes; details', 'Tag'], ['short', 'green'], [note, 'red;blue']])
+
+  def test_csv_delimiter_retry_does_not_split_a_single_column_header(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      src = Path(tmp) / 'data.csv'
+      src.write_text('Text; optional\n' + 'x' * 4100 + '\n', encoding='utf-8')
+      preview = sheet.run('inspect', [src], None, {})['preview']
+      self.assertEqual(preview['headers'], ['Text; optional'])
+
   def test_decimal_comma_is_decided_per_column(self):
     with tempfile.TemporaryDirectory() as tmp:
       tmp_dir = Path(tmp)

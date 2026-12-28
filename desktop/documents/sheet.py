@@ -566,6 +566,19 @@ def _decode_cp1252(raw: bytes) -> str | None:
     return None
 
 
+def _matches_csv_sample(text: str, delimiter: str, sample_end: int) -> bool:
+  # A physical newline can be inside a quoted field. Check complete records through the cutoff.
+  stream = io.StringIO(text, newline='')
+  rows = csv.reader(stream, delimiter=delimiter, strict=True)
+  width = len(next(rows, []))
+  for row in rows:
+    if width < 2 or len(row) != width:
+      return False
+    if stream.tell() >= sample_end:
+      return True
+  return False
+
+
 def _read_csv_file(path: Path, requested_encoding: str | None = None) -> tuple[list[list[str]], str, str, list[str]]:
   raw = path.read_bytes()
   warnings: list[str] = []
@@ -625,11 +638,22 @@ def _read_csv_file(path: Path, requested_encoding: str | None = None) -> tuple[l
   delimiter = '\t' if path.suffix.lower() == '.tsv' else ','
   sample = text[:4096]
   if path.suffix.lower() != '.tsv' and sample.strip():
-    try:
-      sniffed = csv.Sniffer().sniff(sample, delimiters=',;\t|')
-      delimiter = sniffed.delimiter
-    except csv.Error:
-      delimiter = ','
+    samples = [sample]
+    if len(text) > len(sample) and text[len(sample)] not in '\r\n':
+      # A partial final line can make otherwise consistent delimiter counts disagree.
+      line_end = max(sample.rfind('\r'), sample.rfind('\n')) + 1
+      if 0 < line_end < len(sample):
+        samples.append(sample[:line_end])
+    sniffer = csv.Sniffer()
+    for candidate in samples:
+      try:
+        detected = sniffer.sniff(candidate, delimiters=',;\t|').delimiter
+        if candidate != sample and detected != ',' and not _matches_csv_sample(text, detected, len(sample)):
+          continue
+        delimiter = detected
+        break
+      except csv.Error:
+        continue
 
   try:
     rows = list(csv.reader(io.StringIO(text, newline=''), delimiter=delimiter))
