@@ -91,3 +91,46 @@ test('ScreenEventBuffer invalidate clears temporal stall counters', () => {
   assert.equal(ctx.temporal.unchangedSinceTs, null)
   assert.equal(ctx.temporal.elapsedSinceChangeMs, 0)
 })
+
+test('a collapsed scroll is still a change after a quiet interval', () => {
+  let clock = 1000
+  const buf = new ScreenEventBuffer({ now: () => clock })
+  const scroll = (seq) => buf.admit({
+    seq, ts: clock, focus: 'Editor', kind: 'scroll', action: 'scrolled', confidence: 1,
+    detail: { direction: 'down', deltaY: 50 },
+  })
+  scroll(1)
+  clock = 2000
+  buf.recordUnchanged({ seq: 2 })
+  clock = 4500
+  assert.equal(scroll(3).collapsed, true)
+  const ctx = buf.context()
+  assert.equal(ctx.recentEvents.length, 1)
+  assert.equal(ctx.recentEvents[0].repeatCount, 2)
+  assert.equal(ctx.temporal.unchangedCount, 0)
+  assert.equal(ctx.temporal.lastChangeTs, clock)
+  assert.equal(assessPlanningEvidence(ctx, {}, { now: clock, stallAfterMs: 3000 }).needsFullFrame, false)
+})
+
+test('invalid unchanged reports cannot advance evidence freshness or the stall clock', () => {
+  let clock = 4500
+  const buf = new ScreenEventBuffer({ now: () => clock, maxAgeMs: 1000 })
+  buf.invalidate('init', { epoch: 2, policyRevision: 3, focus: 'Editor' })
+  assert.equal(buf.recordUnchanged({ seq: 10 }).recorded, true)
+  const before = buf.context()
+  for (const report of [
+    { seq: 8 }, { seq: 10 }, { seq: 10.5 }, {}, { seq: 11, ts: 4400 }, { seq: 11, ts: 100000 },
+    { seq: 11, policy: 'exclude' }, { seq: 11, ts: NaN }, { seq: 11, epoch: 1 }, { seq: 11, policyRevision: 2 }, { seq: 11, focus: 'Other' },
+  ]) {
+    assert.equal(buf.recordUnchanged(report).recorded, false)
+    const after = buf.context()
+    assert.equal(after.latestSeq, before.latestSeq)
+    assert.equal(after.latestTs, before.latestTs)
+    assert.deepEqual(after.temporal, before.temporal)
+  }
+  clock += 2000
+  assert.equal(buf.recordUnchanged({ seq: 11, ts: 4600 }).reason, 'expired')
+  buf.invalidate('policy_changed', { policy: 'exclude' })
+  assert.equal(buf.recordUnchanged({ seq: 11 }).reason, 'policy_blocked')
+  assert.equal(buf.context().temporal.unchangedCount, 0)
+})

@@ -688,21 +688,52 @@ export class ScreenEventBuffer {
     this.#lastError = cleanText(message || 'observer_error', 120)
   }
 
-  recordUnchanged({ seq, ts = this.now(), focus = this.#focus } = {}) {
+  #scopeError({ policy, epoch, policyRevision, focus }, currentPolicy = this.#policy) {
+    if (!isPolicyPermitted(currentPolicy) || isPolicyBlocked(policy)) {
+      this.#dropped.policy++
+      return 'policy_blocked'
+    }
+    if (epoch !== this.#epoch) {
+      this.#dropped.epoch++
+      return 'stale_epoch'
+    }
+    if (policyRevision !== this.#policyRevision) {
+      this.#dropped.policy++
+      return 'stale_policy_revision'
+    }
     if (this.#focus != null && focus != null && focus !== this.#focus) {
       this.#dropped.focus++
-      return { recorded: false, reason: 'stale_focus' }
+      return 'stale_focus'
     }
-    const stamp = Number.isFinite(ts) ? ts : this.now()
-    if (this.#unchangedSinceTs === null) this.#unchangedSinceTs = this.#lastChangeTs ?? stamp
+  }
+
+  recordUnchanged({
+    seq, ts, policy, focus = this.#focus, epoch = this.#epoch, policyRevision = this.#policyRevision,
+  } = {}) {
+    const reason = this.#scopeError({ policy, epoch, policyRevision, focus })
+    if (reason) return { recorded: false, reason }
+    // Multiple events can describe one frame, but an unchanged tick must be
+    // a new observation and must never refresh evidence with an older clock.
+    if (!Number.isSafeInteger(seq) || seq <= this.#latestSeq) {
+      this.#dropped.late++
+      return { recorded: false, reason: 'late_report' }
+    }
+    const now = this.now()
+    const stamp = ts === undefined ? now : ts
+    if (!Number.isFinite(stamp) || stamp < this.#latestTs || stamp > now || now - stamp > this.maxAgeMs) {
+      this.#dropped.stale++
+      return { recorded: false, reason: 'expired' }
+    }
+    this.#focus ??= focus
+    this.#unchangedSinceTs ??= this.#lastChangeTs ?? stamp
     this.#unchangedCount++
-    if (Number.isInteger(seq) && seq >= this.#latestSeq) this.#latestSeq = seq
-    this.#latestTs = Math.max(this.#latestTs, stamp)
+    this.#latestSeq = seq
+    this.#latestTs = stamp
     return {
       recorded: true,
       unchangedCount: this.#unchangedCount,
       unchangedSinceTs: this.#unchangedSinceTs,
-      elapsedSinceChangeMs: Math.max(0, stamp - this.#unchangedSinceTs),
+      elapsedSinceChangeMs: stamp - this.#unchangedSinceTs,
     }
   }
 
@@ -721,22 +752,13 @@ export class ScreenEventBuffer {
 
   admit(event, { now = this.now(), policy = this.#policy, geometry = null } = {}) {
     if (!event || typeof event !== 'object') return { admitted: false, reason: 'invalid' }
-    if (!isPolicyPermitted(policy) || isPolicyBlocked(event.policy)) {
-      this.#dropped.policy++
-      return { admitted: false, reason: 'policy_blocked' }
-    }
-    if ((event.epoch ?? 0) !== this.#epoch) {
-      this.#dropped.epoch++
-      return { admitted: false, reason: 'stale_epoch' }
-    }
-    if ((event.policyRevision ?? 0) !== this.#policyRevision) {
-      this.#dropped.policy++
-      return { admitted: false, reason: 'stale_policy_revision' }
-    }
-    if (this.#focus != null && event.focus != null && event.focus !== this.#focus) {
-      this.#dropped.focus++
-      return { admitted: false, reason: 'stale_focus' }
-    }
+    const reason = this.#scopeError({
+      policy: event.policy,
+      epoch: event.epoch ?? 0,
+      policyRevision: event.policyRevision ?? 0,
+      focus: event.focus,
+    }, policy)
+    if (reason) return { admitted: false, reason }
     if (!Number.isInteger(event.seq) || event.seq < this.#latestSeq) {
       this.#dropped.late++
       return { admitted: false, reason: 'late_report' }
@@ -754,6 +776,9 @@ export class ScreenEventBuffer {
     this.prune(now)
     this.#latestSeq = Math.max(this.#latestSeq, event.seq)
     this.#latestTs = Math.max(this.#latestTs, ts)
+    this.#unchangedCount = 0
+    this.#unchangedSinceTs = null
+    this.#lastChangeTs = ts
     if (event.focus != null) this.#focus = event.focus
     if (event.action === 'geometry_changed') this.#geometryChanged = true
 
@@ -819,9 +844,6 @@ export class ScreenEventBuffer {
 
     this.#events.push(event)
     while (this.#events.length > this.maxEvents) this.#events.shift()
-    this.#unchangedCount = 0
-    this.#unchangedSinceTs = null
-    this.#lastChangeTs = ts
     return { admitted: true, collapsed: false, event }
   }
 
@@ -915,7 +937,7 @@ export function assessPlanningEvidence(
     if (latest?.action === 'policy_changed') reasons.push('policy_changed')
     if (latest?.kind === 'scroll' && latest.detail?.oscillating) reasons.push('scroll_stalled')
     if (
-      stallAfterMs != null &&
+      Number.isFinite(stallAfterMs) &&
       stallAfterMs > 0 &&
       (context.temporal?.elapsedSinceChangeMs ?? 0) >= stallAfterMs
     ) {
