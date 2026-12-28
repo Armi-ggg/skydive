@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createActionPolicyGuard } from '../desktop/action-policy.mjs'
+import { createAppPolicyStore } from '../desktop/app-policy.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { planWithGoalCheck } from '../desktop/goal-check.mjs'
@@ -121,3 +126,61 @@ for (const mode of ['dx', 'dy', 'keys']) {
     assert.equal(sent.length, 2)
   })
 }
+
+for (const mode of ['批准', '拒绝', '停止']) {
+  test('审批结束应释放记录 · ' + mode, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'skydive-review-'))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const store = createAppPolicyStore({ directory })
+    store.setRule({ platform: 'darwin', bundleId: 'com.example.other', mode: 'exclude' })
+    const target = () => ({
+      platform: 'darwin', bundleId: 'com.example.sheets', pid: 4242,
+      processStartTime: '2026-01-01T00:00:00Z', windowId: 'win-42', displayName: 'Sheets',
+    })
+    const guard = createActionPolicyGuard({ store, resolveFocus: target, resolvePoint: target, resolveTarget: target })
+    let performed = 0, reviews = 0
+    const session = create({
+      async plan(task) {
+        await task.observeAfterInput(async () => 'frame-' + task.rounds, String)
+        return response(task.rounds === 1 ? { name: 'click', x: 400, y: 400 } : { name: 'done', text: 'OK' })
+      },
+      checkPolicyBeforeApproval: ({ action }) => guard.checkBeforeApproval({
+        action, channel: 'foreground', area: { x: 0, y: 0, width: 1000, height: 1000 },
+      }),
+      releasePolicyTicket: ticket => guard.releaseTicket(ticket),
+      perform() { performed++ },
+    }, (s, id) => {
+      reviews++
+      if (mode === '停止') s.stop()
+      else s.review(id, mode === '批准')
+    }, 'always')
+    try {
+      for (let i = 0; i < 10; i++) await session.submit('Click July')
+      t.diagnostic(JSON.stringify({ reviews, performed, pending: guard.activeTicketCount() }))
+      assert.equal(reviews, 10)
+      assert.equal(performed, mode === '批准' ? 10 : 0)
+      assert.equal(guard.activeTicketCount(), 0, '审批已结束，guard 仍保留活动记录')
+    } finally {
+      guard.dispose()
+    }
+  })
+}
+
+test('an approval that settles after Stop releases exactly once', async () => {
+  const check = Promise.withResolvers()
+  const issued = Promise.withResolvers()
+  const released = []
+  const session = create({
+    plan: async () => response({name: 'click', x: 300, y: 300}),
+    checkPolicyBeforeApproval() { issued.resolve(); return check.promise },
+    releasePolicyTicket: ticket => released.push(ticket),
+    perform() { assert.fail('stopped') },
+  })
+  const run = session.submit('Click July')
+  await issued.promise
+  session.stop()
+  await run
+  check.resolve({ allowed: true, ticket: 'late' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(released, ['late'])
+})
