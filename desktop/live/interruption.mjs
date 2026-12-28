@@ -11,6 +11,9 @@ export const CONTINUATION_POLICY =
   'For the goal repeat the user’s request or latest corrected target. Never repeat a completed or uncertain input.'
 
 export const continuation = /^(?:(?:please\s+)?(?:continue|resume)|请?(?:继续(?:执行|操作)?|接着做))[.!。！]?$/i
+const trailingContinuation = /^(?:(?:please\s+)?(?:continue|resume)|(?:然后\s*)?请?(?:继续(?:执行|操作)?|接着做))[.!。！]?$/i
+const spokenCorrectionContinue = /^([改换][成为用][\p{Script=Han}\w]+?)\s*(然后\s*请?(?:继续(?:执行|操作)?|接着做)[.!。！]?)$/u
+const spokenBoundaryBlocked = /(?:然后|不对|还是|或者?|别|不要|暂停|停止|取消|继续|输入|写入|等一[等下])/
 
 function summary(text) {
   if (isSensitiveLabel(text) || containsSecretOrSensitive(text)) return '[redacted]'
@@ -137,7 +140,13 @@ export class LiveGoal {
         return true
       }
       if (!continuation.test(text)) {
-        const parts = /^([^,.!?，。！？;；]+)([,.!?，。！？;；])\s*(.+)$/.exec(text)
+        let parts = /^([^,.!?，。！？;；]+)([,.!?，。！？;；])\s*(.+)$/.exec(text)
+        if (!parts) {
+          const spoken = spokenCorrectionContinue.exec(text)
+          if (spoken && !spokenBoundaryBlocked.test(spoken[1])) {
+            parts = [text, spoken[1], '，', spoken[2]]
+          }
+        }
         const correction = selectionRevision(parts ? parts[1].trim() : text)
         if (correction === undefined) {
           const edit = goalCorrection(text)
@@ -146,7 +155,7 @@ export class LiveGoal {
           else if (edit !== undefined && !questionKind(edit)) this.#revise(summary(edit))
           return false
         }
-        const resume = parts && !/[?？]/.test(parts[2]) && continuation.test(parts[3])
+        const resume = parts && !/[?？]/.test(parts[2]) && trailingContinuation.test(parts[3])
         this.#revise(parts && !resume ? '' : correction, true)
         // An unmarked Gemini fragment may still end in a question.
         if (!correction || !resume || !final) return false

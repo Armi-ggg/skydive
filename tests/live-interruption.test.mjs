@@ -405,6 +405,8 @@ for (const provider of ['Gemini', 'OpenAI']) {
   for (const [phrase, goal] of [
     ['Use Active instead. Continue.', 'Click Active'],
     ['改成进行中，继续。', '点击进行中'],
+    ['改成进行中然后继续', '点击进行中'],
+    ['改成进行中，然后继续。', '点击进行中'],
     ['Switch that to “In Progress”. Please resume!', 'Click In Progress'],
     ['换为“进行中”，请继续。', '点击进行中'],
   ]) {
@@ -464,6 +466,7 @@ for (const provider of ['Gemini', 'OpenAI']) {
     for (const phrase of [
       'Use Active instead. Continue?', 'Use Active instead? Continue.', 'Use Active instead Continue?',
       '改成进行中？继续。', '改成进行中，继续吗？',
+      '改成进行中？然后继续。', '改成进行中，然后继续吗？',
     ]) {
       const fixture = await connect(t, provider)
       const { live, propose, events, say } = fixture
@@ -490,6 +493,7 @@ for (const provider of ['Gemini', 'OpenAI']) {
       'Use something else instead. Continue.', 'Use nothing instead. Continue.', '改成随便，继续。',
       'Use the Continue button instead. Continue.', '改成哪项，继续。', '改成继续按钮，继续。',
       '改成进行中，继续吗？', '改成那个，继续', '改成删除，继续', '改成进行中，先别继续', '点击继续，继续',
+      '改成进行中，先别然后继续', '改成那个然后继续', '改成删除然后继续',
     ]) {
       const fixture = await connect(t, provider)
       const { live, propose, events } = fixture
