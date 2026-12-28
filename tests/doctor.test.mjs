@@ -362,6 +362,13 @@ test('runDoctor checks configured OCR language packs against installed Tesseract
   assert.equal(bothFix.status, 'ok')
   assert.equal(bothFix.fix, '')
 
+  for (const lang of ['eng + osd', 'eng++osd']) {
+    const report = await run(lang, 'List of available languages in "/opt/homebrew/share/tessdata/" (2):\neng\nosd\n')
+    const check = report.checks.find((c) => c.id === 'tesseract')
+    assert.equal(check.status, 'warn')
+    assert.match(check.fix, /SKYDIVE_OCR_LANG/)
+  }
+
   const defaultEng = await run(null, 'List of available languages in "/usr/share/tessdata/" (1):\nchi_sim\n')
   const defaultFix = defaultEng.checks.find((c) => c.id === 'tesseract')
   assert.equal(defaultFix.status, 'warn')

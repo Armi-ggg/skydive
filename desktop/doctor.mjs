@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { promisify } from 'node:util'
 import { isLoopbackUrl, isPrivateNetworkUrl } from './chat-vision.mjs'
 import { DEFAULT_GEMINI_MODEL } from './gemini-vision.mjs'
-import { tesseractEnv } from './ocr.mjs'
+import { isOcrLanguage, tesseractEnv } from './ocr.mjs'
 import { listSpeechPacks, resolveVoice } from './speech.mjs'
 import { isWaylandPortalDisabled, isWaylandSession, waylandPortalHelperPath, waylandProbeEnv } from './wayland.mjs'
 import { pickOfflineVoice, probeLocalTts } from './tts.mjs'
@@ -28,12 +28,7 @@ function checkNode(version = process.versions.node) {
   }
 }
 
-async function checkTesseract(exec, env, platform, ocrLang) {
-  const configured = String(ocrLang || 'eng')
-    .split('+')
-    .map((code) => code.trim())
-    .filter(Boolean)
-  const wanted = [...new Set(configured.length ? configured : ['eng'])]
+async function checkTesseract(exec, env, platform, ocrLang = 'eng') {
   try {
     const { stdout } = await exec('tesseract', ['--list-langs'], {
       timeout: 3000,
@@ -44,6 +39,16 @@ async function checkTesseract(exec, env, platform, ocrLang) {
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter((s) => s && !s.startsWith('List of available'))
+    if (!isOcrLanguage(ocrLang) || ocrLang.split('+').includes('')) {
+      return {
+        id: 'tesseract',
+        label: 'Local OCR (Tesseract)',
+        status: 'warn',
+        detail: 'Invalid OCR language',
+        fix: 'Set SKYDIVE_OCR_LANG to language codes joined with + and no spaces, e.g. eng+chi_sim.',
+      }
+    }
+    const wanted = [...new Set(ocrLang.split('+'))]
     const missing = wanted.filter((code) => !langs.includes(code))
     const names = missing.map((code) => (code === 'eng' ? 'eng (English)' : code)).join(', ')
     return {

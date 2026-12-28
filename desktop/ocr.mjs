@@ -111,9 +111,13 @@ function decodeImage(image) {
   return Buffer.from(image.slice(image.indexOf(',') + 1), 'base64')
 }
 
+export function isOcrLanguage(language) {
+  return typeof language === 'string' && /^[a-zA-Z0-9_+]{2,60}$/.test(language)
+}
+
 export async function recognize(image, signal, language = 'eng', options = {}) {
   signal.throwIfAborted()
-  if (typeof language !== 'string' || !/^[a-zA-Z0-9_+]{2,60}$/.test(language)) throw Error('Invalid OCR language')
+  if (!isOcrLanguage(language)) throw Error('Invalid OCR language')
   const payload = decodeImage(image)
   const [sparse, page] = await Promise.all(['11', '3'].map((mode) => scan(payload, signal, language, mode, options)))
   return mergeBoxes(sparse, page)
