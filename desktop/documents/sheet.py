@@ -19,6 +19,7 @@ import math
 import re
 import statistics
 import zipfile
+from collections import Counter
 from copy import copy
 from datetime import date, datetime
 from decimal import Decimal
@@ -682,15 +683,18 @@ def _resolve_column_index(column_spec: Any, headers: list[str], min_col: int = 1
     return checked(column_spec)
 
   raw = str(column_spec).strip()
-  # 1. Exact header match
-  for offset, header in enumerate(headers):
-    if header == raw:
-      return min_col + offset
-  # 2. Normalized (trimmed / case-insensitive) header match
-  raw_norm = re.sub(r'\s+', ' ', raw).lower()
-  for offset, header in enumerate(headers):
-    if re.sub(r'\s+', ' ', header).lower() == raw_norm:
-      return min_col + offset
+  # Prefer an exact header, then a normalized match. Integers always select
+  # by position, even if the table has duplicate numeric or A1-like headers.
+  matches = [min_col + i for i, header in enumerate(headers) if header == raw]
+  if not matches:
+    normalized = re.sub(r'\s+', ' ', raw).lower()
+    matches = [min_col + i for i, header in enumerate(headers)
+               if re.sub(r'\s+', ' ', header).lower() == normalized]
+  if len(matches) > 1:
+    positions = ', '.join(str(i) for i in matches)
+    raise DocumentToolError('INVALID_OPTIONS', f'列名 "{raw}" 不唯一，请使用数字列序号: {positions}')
+  if matches:
+    return matches[0]
   # 3. Column letter (e.g. "B", "AA")
   if re.fullmatch(r'[A-Za-z]{1,3}', raw):
     return checked(_col_to_index(raw))
@@ -1228,6 +1232,33 @@ def _prepare_filters_for_matrix(
   return prepared, logic
 
 
+def _summary_labels(headers: list[str], min_col: int) -> list[str]:
+  """Keep unique preview keys; qualify collisions by worksheet position."""
+  # shared._json_safe bounds dictionary keys to 120 characters and sanitizes
+  # control characters. Resolve collisions in that same key space, including
+  # a literal header that equals a generated label.
+  key_limit = 120
+  bases = [sanitize_text(header, key_limit) or _index_to_col(min_col + offset)
+           for offset, header in enumerate(headers)]
+  counts = Counter(bases)
+  used = set(bases)
+  labels = []
+  for offset, base in enumerate(bases):
+    label = base
+    if counts[base] > 1:
+      column = _index_to_col(min_col + offset)
+      serial = 1
+      while True:
+        suffix = f' [{column}]' if serial == 1 else f' [{column}:{serial}]'
+        label = sanitize_text(base, key_limit - len(suffix)) + suffix
+        if label not in used:
+          break
+        serial += 1
+      used.add(label)
+    labels.append(label)
+  return labels
+
+
 def _build_column_summary(
   headers: list[str],
   rows: list[list[Any]],
@@ -1623,7 +1654,9 @@ def _op_summarize(inputs: list[Path], output: Path | None, options: dict[str, An
     i: _number_style([row[i] for row in body if i < len(row)], headers[i], warnings, hints.get(i))
     for i in (col_indices if col_indices is not None else range(len(headers)))
   }
-  stats = _build_column_summary(headers, matched, col_indices, styles)
+  first_col = _parse_range(rng)[1] if inputs[0].suffix.lower() not in CSV_EXTENSIONS else 1
+  labels = _summary_labels(headers, first_col)
+  stats = _build_column_summary(labels, matched, col_indices, styles)
 
   groups: dict[str, Any] = {}
   group_col = options.get('groupBy')
@@ -1634,7 +1667,7 @@ def _op_summarize(inputs: list[Path], output: Path | None, options: dict[str, An
       key = str(row[g_idx]).strip() if g_idx < len(row) and row[g_idx] is not None else '(空)'
       buckets.setdefault(key, []).append(row)
     for key, g_rows in buckets.items():
-      groups[key] = {'count': len(g_rows), 'stats': _build_column_summary(headers, g_rows, col_indices, styles)}
+      groups[key] = {'count': len(g_rows), 'stats': _build_column_summary(labels, g_rows, col_indices, styles)}
 
   quote_eval = None
   quote_opts = options.get('quote') or options.get('quotes')

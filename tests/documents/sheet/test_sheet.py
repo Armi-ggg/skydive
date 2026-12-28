@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import importlib.util
 import json
@@ -225,6 +226,109 @@ class SheetToolTests(unittest.TestCase):
             if expected:
               summary = sheet.run('summarize', [dest], None, {'numberStyles': preview['numberStyles']})
               self.assertEqual(summary['preview']['stats']['Valor']['sum'], 1234)
+
+  def test_summary_preserves_duplicate_headers_and_group_stats(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      src = Path(tmp) / 'values.csv'
+      src.write_text('Item,Value,Value,Value [B]\nX,2,100,800\nY,3,200,900\n', encoding='utf-8')
+      preview = sheet.run('summarize', [src], None, {'groupBy': 'Item'})['preview']
+      stats = preview['stats']
+      self.assertEqual(preview['headers'], ['Item', 'Value', 'Value', 'Value [B]'])
+      self.assertEqual(len(stats), 4)
+      self.assertEqual(stats['Value [B]']['sum'], 1700)
+      keys = {entry['sum']: key for key, entry in stats.items() if 'sum' in entry}
+      for selector, total, group_sum in [('B', 5, 2), (2, 5, 2), ('C', 300, 100), ('3', 300, 100)]:
+        with self.subTest(selector=selector):
+          key = keys[total]
+          selected = sheet.run('summarize', [src], None, {'columns': selector})['preview']['stats']
+          self.assertEqual(list(selected), [key])
+          self.assertEqual(selected[key]['sum'], total)
+          self.assertEqual(preview['groups']['X']['stats'][key]['sum'], group_sum)
+
+  def test_runner_summary_keys_remain_distinct_after_preview_sanitization(self):
+    # The runner clamps dictionary keys to 120 characters and strips control
+    # characters. Check the public result, not just sheet.run's raw dictionary.
+    long = 'a' * 117
+    wide = '数' * 117
+    cases = [
+      [long, long, long + ' [note]'],
+      [wide, wide, wide[:115] + '… [A]'],
+      ['識' * 119 + '-X', '識' * 119 + '-Y', '識' * 119 + '…'],
+      ['Value', 'Value', 'Value [A]'],
+      ['Net\x01price', 'Net price', 'Net price [A]'],
+      ['\x01', '\x02', 'A'],
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+      base = Path(tmp)
+      for case_no, headers in enumerate(cases):
+        for suffix in ('.csv', '.xlsx') if case_no < 4 else ('.csv',):
+          with self.subTest(case=case_no, suffix=suffix):
+            src = base / f'input-{case_no}{suffix}'
+            rows = [headers + ['Group'], [2, 20, 200, 'X'], [3, 30, 300, 'Y']]
+            if suffix == '.csv':
+              with src.open('w', encoding='utf-8', newline='') as file:
+                csv.writer(file).writerows(rows)
+            else:
+              wb = openpyxl.Workbook()
+              for row in rows:
+                wb.active.append(row)
+              wb.save(src)
+              wb.close()
+            digest = _sha256(src)
+
+            def run_summary(columns):
+              payload = {'module': 'sheet', 'operation': 'summarize',
+                         'inputs': [str(src)], 'output': None, 'readOnly': True,
+                         'tempDir': str(base), 'options': {'columns': columns, 'groupBy': 'Group'}}
+              proc = subprocess.run([sys.executable, str(ROOT / 'desktop/documents/runner.py')],
+                                    input=json.dumps(payload), text=True, capture_output=True, check=True)
+              result = json.loads(proc.stdout)
+              self.assertTrue(result['ok'])
+              self.assertEqual(_sha256(src), digest)
+              return result['result']['preview']
+
+            summary = run_summary([1, 2, 3, 'Group'])
+            stats = summary['stats']
+            self.assertEqual(len(stats), 4)
+            self.assertIn('Group', stats)
+            self.assertTrue(all(0 < len(key) <= 120 for key in stats))
+            keys = {entry['sum']: key for key, entry in stats.items() if 'sum' in entry}
+            self.assertEqual(set(keys), {5, 50, 500})
+            if case_no in (1, 3, 4):
+              self.assertEqual(keys[500], headers[2])  # retain an existing safe literal key
+            # Selecting only part of the table must not change the keys.
+            subset = run_summary([1, 3])
+            self.assertEqual(subset['stats'], {keys[total]: stats[keys[total]] for total in (5, 500)})
+            for group, totals in [('X', (2, 200)), ('Y', (3, 300))]:
+              group_stats = subset['groups'][group]['stats']
+              self.assertEqual(group_stats, {key: summary['groups'][group]['stats'][key]
+                                             for key in (keys[5], keys[500])})
+              self.assertEqual([group_stats[keys[5]]['sum'], group_stats[keys[500]]['sum']], list(totals))
+
+  def test_ambiguous_header_selector_does_not_choose_the_first_match(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      src, out = Path(tmp) / 'values.csv', Path(tmp) / 'sorted.csv'
+      src.write_text('Item,Value,Value\nX,2,100\nY,3,200\n', encoding='utf-8')
+      for name in ('Value', 'value'):
+        for op, options in [('sort', {'column': name}), ('summarize', {'columns': name}),
+                            ('summarize', {'groupBy': name})]:
+          with self.subTest(name=name, op=op):
+            out.unlink(missing_ok=True)
+            with self.assertRaises(DocumentToolError) as err:
+              sheet.run(op, [src], out if op == 'sort' else None, options)
+            self.assertEqual(err.exception.code, 'INVALID_OPTIONS')
+      self.assertFalse(out.exists())
+      src.write_text('Item,Value,VALUE\nX,2,100\n', encoding='utf-8')
+      self.assertEqual(sheet.run('summarize', [src], None, {'columns': 'VALUE'})['preview']['stats']['VALUE']['sum'], 100)
+      with self.assertRaises(DocumentToolError):
+        sheet.run('summarize', [src], None, {'columns': 'value'})
+
+      # A literal header that looks like a coordinate is still a name.
+      src.write_text('Item,B,B\nX,2,100\n', encoding='utf-8')
+      with self.assertRaises(DocumentToolError):
+        sheet.run('summarize', [src], None, {'columns': 'B'})
+      stats = sheet.run('summarize', [src], None, {'columns': [2, 3]})['preview']['stats']
+      self.assertEqual({key: value['sum'] for key, value in stats.items()}, {'B [B]': 2, 'B [C]': 100})
 
   def test_csv_highlight_to_xlsx_keeps_preamble_and_header_position(self):
     with tempfile.TemporaryDirectory() as tmp:
