@@ -122,6 +122,145 @@ test('extracts structured schedule.html sessions with duration, location, and re
   assert.equal(drafts[1].location, 'Studio 1 · South wing')
 })
 
+test('structured calendar candidates retain their own time zones and durations when exported', async () => {
+  const first = '<article><h2>First</h2><time>2026-12-29 09:30 America/New_York</time><p>30 minutes</p></article>'
+  const second = '<article><h2>Second</h2><time>2026-12-29 17:00 Europe/Berlin</time><p>120 minutes</p></article>'
+  const saved = []
+  const session = createCalendarSession({
+    platform: 'linux', provider: { available: false }, now: () => new Date('2026-12-20T12:00:00Z'), timeZone: 'UTC',
+    saveFile: async (payload) => { saved.push(payload); return { canceled: false, filePath: 'fixture.ics' } },
+  })
+  const html = '<h1>Training schedule</h1>' + first + second
+  const extracted = await session.request({ action: 'extract', html })
+  assert.equal(extracted.drafts.length, 2)
+  assert.deepEqual(extracted.drafts.map(d => [d.timeZone, d.startIso, d.endIso]), [
+    ['America/New_York', '2026-12-29T14:30:00.000Z', '2026-12-29T15:00:00.000Z'],
+    ['Europe/Berlin', '2026-12-29T16:00:00.000Z', '2026-12-29T18:00:00.000Z'],
+  ])
+  const chosen = await session.request({ action: 'update', activeIndex: 1 })
+  const committed = await session.request({ action: 'commit', mode: 'ics', revision: chosen.revision, approved: true })
+  assert.equal(committed.status, 'saved')
+  assert.match(saved[0].content, /DTSTART:20261229T160000Z/)
+  assert.match(saved[0].content, /DTEND:20261229T180000Z/)
+  const reversed = await session.request({ action: 'extract', html: '<h1>Training schedule</h1>' + second + first })
+  assert.deepEqual(reversed.drafts.map(d => [d.timeZone, d.startIso, d.endIso]),
+    [...extracted.drafts].reverse().map(d => [d.timeZone, d.startIso, d.endIso]))
+})
+
+test('calendar articles inherit shared metadata rather than sibling values', () => {
+  const now = new Date('2026-12-20T12:00:00Z')
+  const first = '<article><h2>First</h2><time>2026-12-29 09:30 America/New_York</time><p>30 minutes</p></article>'
+  const second = '<article><h2>Second</h2><time>17:00</time></article>'
+  const read = header => extractCalendarDrafts({ html: '<h1>Training schedule</h1>' + header + first + second, now, timeZone: 'UTC' })
+  const [a, b] = read('<p>2026-12-30 Europe/Paris · 90 minutes</p>')
+  assert.deepEqual([a.timeZone, a.startIso, a.endIso], ['America/New_York', '2026-12-29T14:30:00.000Z', '2026-12-29T15:00:00.000Z'])
+  assert.deepEqual([b.timeZone, b.startIso, b.endIso], ['Europe/Paris', '2026-12-30T16:00:00.000Z', '2026-12-30T17:30:00.000Z'])
+  const [, withoutShared] = read('')
+  assert.deepEqual([withoutShared.timeZone, withoutShared.startIso, withoutShared.endIso],
+    ['UTC', '2026-12-20T17:00:00.000Z', '2026-12-20T18:00:00.000Z'])
+  assert.ok(withoutShared.warnings.some(w => w.code === 'date-inferred-today'))
+})
+
+test('a shared relative calendar date resolves once in its own time zone', () => {
+  const [a, b, c] = extractCalendarDrafts({
+    html: '<header>Today America/New_York · 90 minutes</header>'
+      + '<article><h2>A</h2><time>09:30 America/New_York</time></article>'
+      + '<article><h2>B</h2><time>17:00 Europe/Berlin</time></article>'
+      + '<article><h2>C</h2><time>Today 17:00 Europe/Berlin</time></article>',
+    now: new Date('2026-12-29T01:00:00Z'), timeZone: 'UTC',
+  })
+  assert.deepEqual([a.startDate, b.startDate, c.startDate], ['2026-12-28', '2026-12-28', '2026-12-29'])
+  assert.equal(b.startIso, '2026-12-28T16:00:00.000Z')
+  assert.equal(b.endIso, '2026-12-28T17:30:00.000Z')
+})
+
+test('article arrival offsets do not override the shared event duration', () => {
+  const drafts = extractCalendarDrafts({
+    html: '<header>2026-12-30 Europe/Paris · 90-minute workshop</header>'
+      + '<article><h2>Arrivals</h2><time>09:30</time><p>Arrive 15 minutes early</p></article>'
+      + '<article><h2>Unrelated</h2><time>10:30</time><p>Parking is 5 minutes away</p></article>'
+      + '<article><h2>Explicit duration</h2><time>11:30</time><p>Duration: 30 minutes</p></article>'
+      + '<article><h2>Explicit time duration</h2><time>12:30 (120 minutes)</time></article>'
+      + '<article><h2>Simple duration field</h2><time>17:00</time><p>45 minutes.</p></article>'
+      + '<article><h2>Localized duration</h2><time>08:00</time><p>Duração: 30 minutos</p></article>'
+      + '<article><h2>Localized duration B</h2><time>11:00</time><p>Duración: 2 horas</p></article>'
+      + '<article><h2>Clock minutes</h2><time>14点30分</time></article>'
+      + '<article><h2>Chinese duration field</h2><time>15:00</time><p>时长：45分钟</p></article>',
+    now: new Date('2026-12-20T12:00:00Z'), timeZone: 'UTC',
+  })
+  assert.deepEqual(drafts.map(d => (Date.parse(d.endIso) - Date.parse(d.startIso)) / 60000), [90, 90, 30, 120, 45, 30, 120, 90, 45])
+})
+
+test('explicit compound article durations are retained as a whole', () => {
+  const header = '<header>2026-12-30 Europe/Paris · 90-minute workshop</header>'
+  const drafts = extractCalendarDrafts({
+    html: header
+      + '<article><h2>A</h2><time>09:30</time><p>Duration: 1 hour 30 minutes</p></article>'
+      + '<article><h2>B</h2><time>10:30</time><p>Duration: 2 hours and 15 minutes</p></article>'
+      + '<article><h2>C</h2><time>11:30 (1 hour 30 minutes)</time></article>'
+      + '<article><h2>D</h2><time>12:30 (2 hours 15 minutes)</time></article>'
+      + '<article><h2>E</h2><time>13:30</time><p>45 minutes</p></article>'
+      + '<article><h2>F</h2><time>14:30</time><p>Arrive 10 minutes early</p></article>'
+      + '<article><h2>G</h2><time>15:30 (2 hours, 15 minutes)</time></article>'
+      + '<article><h2>H</h2><time>16:30</time><p>2 hours 15 minutes</p></article>',
+    now: new Date('2026-12-20T12:00:00Z'), timeZone: 'UTC',
+  })
+  assert.deepEqual(drafts.map(d => (Date.parse(d.endIso) - Date.parse(d.startIso)) / 60000), [90, 135, 90, 135, 45, 90, 135, 135])
+  const [withoutDefault] = extractCalendarDrafts({
+    html: '<header>2026-12-30 Europe/Paris</header>'
+      + '<article><h2>Talk</h2><time>09:30</time><p>Duração: 30 minutos</p></article>',
+    now: new Date('2026-12-20T12:00:00Z'), timeZone: 'UTC',
+  })
+  assert.equal((Date.parse(withoutDefault.endIso) - Date.parse(withoutDefault.startIso)) / 60000, 30)
+})
+
+test('localized article clock quantities do not override shared or explicit durations', () => {
+  const now = new Date('2026-12-20T12:00:00Z')
+  const cases = [
+    ['às 15 horas', '15:00', 90], ['a las 15 horas', '15:00', 90],
+    ['às 14h e 30min', '14:30', 90], ['a las 14h y 30min', '14:30', 90],
+    ['às 15 horas por 45 minutos', '15:00', 45],
+    ['às 15 horas, dura 2 horas e meia', '15:00', 150],
+    ['a las 15 horas, dura 2 horas y media', '15:00', 150],
+    ['às 14h e 30min (45 minutes)', '14:30', 45],
+    ['14点30分', '14:30', 90],
+  ]
+  const html = '<header>2026-12-30 Europe/Paris · 90 minutes</header>' + cases.map(([clock], i) =>
+    '<article><h2>Session ' + i + '</h2><time>' + clock + '</time></article>').join('')
+  const drafts = extractCalendarDrafts({ html, now, timeZone: 'UTC' })
+  for (const [i, [clock, start, duration]] of cases.entries()) {
+    assert.equal(drafts[i].startTime, start, clock)
+    assert.equal((Date.parse(drafts[i].endIso) - Date.parse(drafts[i].startIso)) / 60000, duration, clock)
+  }
+})
+
+test('unzoned relative calendar context is resolved in each candidate zone', () => {
+  const html = '<header>Today · 90 minutes</header>'
+    + '<article><h2>A</h2><time>09:30 America/New_York</time></article>'
+    + '<article><h2>B</h2><time>17:00 Europe/Berlin</time></article>'
+    + '<article><h2>C</h2><time>12:00</time></article>'
+  const drafts = extractCalendarDrafts({ html, now: new Date('2026-12-29T01:00:00Z'), timeZone: 'UTC' })
+  assert.deepEqual(drafts.map(d => d.startDate), ['2026-12-28', '2026-12-29', '2026-12-29'])
+  assert.equal(drafts[0].startIso, '2026-12-28T14:30:00.000Z')
+})
+
+test('explicit article durations survive relative wording and unrelated quantities', () => {
+  for (const shared of ['', '90 minutes']) {
+    const cases = [
+      ['The session lasts 45 minutes before lunch.', 45],
+      ['The session lasts 45 minutes before lunch, followed by a 15-minute break.', 45],
+      ['Duration: 2 hours before lunch, followed by a 15-minute break.', 120],
+      ['Duration: 1 hour 30 minutes before lunch.', 90],
+      ['La sesión dura 45 minutos antes de comer.', 45],
+      ['Arrive 15 minutes early.', shared ? 90 : 60],
+    ]
+    const html = '<header>2026-12-30 Europe/Paris ' + shared + '</header>'
+      + cases.map(([description], i) => '<article><h2>Session ' + i + '</h2><time>09:30</time><p>' + description + '</p></article>').join('')
+    const drafts = extractCalendarDrafts({ html, now: new Date('2026-12-20T12:00:00Z'), timeZone: 'UTC' })
+    assert.deepEqual(drafts.map(d => (Date.parse(d.endIso) - Date.parse(d.startIso)) / 60000), cases.map(([, duration]) => duration))
+  }
+})
+
 test('extracts selected text using page context without overwriting explicit selection', () => {
   const [draft] = extractCalendarDrafts({
     html: scheduleHtml,
