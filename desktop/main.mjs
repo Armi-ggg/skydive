@@ -3264,19 +3264,33 @@ async function startLive(options = {}) {
         },
         onAudioChunk(chunk) {
           if (openaiRealtime !== live) return
+          const { sessionId, turnId, playbackSeq } = chunk
           audio.claimOutput({
             id: 'openai-realtime-audio',
-            stop: (reason) => send('liveAudioStop', { reason }),
+            stop: (reason) => {
+              const playback = { sessionId, turnId, playbackSeq }
+              if (openaiRealtime !== live) return false
+              return live.notifyPlaybackStopped(playback, async (target) => {
+                try {
+                  // The renderer owns the playback clock. Read it while
+                  // stopping this specific queue, before clearing its state.
+                  return await request('stopLiveAudio', target, AbortSignal.timeout(500))
+                } finally {
+                  // Also stop on timeout/failure, but never stop a newer queue.
+                  if (openaiRealtime === live) send('liveAudioStop', { reason, ...playback })
+                }
+              })
+            },
           })
           send('liveAudioChunk', chunk)
         },
         onStopAudio(reason, playback) {
+          if (openaiRealtime !== live) return
+          audio.releaseOutput('openai-realtime-audio')
           if (playback) {
-            audio.releaseOutput('openai-realtime-audio')
             return request('stopLiveAudio', playback, AbortSignal.timeout(500))
           }
-          if (audio.outputOwner?.id === 'openai-realtime-audio') audio.stopOutput(reason)
-          else send('liveAudioStop', { reason })
+          send('liveAudioStop', { reason })
         },
         onTranscript(entry) {
           if (openaiRealtime !== live) return
