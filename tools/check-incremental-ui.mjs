@@ -989,12 +989,23 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await $('launchSpeechLang').selectOption('hi')
   assert.equal(await $('launchSpeechPack').inputValue(), 'qwen3')
   assert(await $('launchSpeechHotwordsBox').isVisible())
+  assert(await $('checkPhrase').isDisabled())
+  assert.equal(
+    await $('phraseResult').innerText(),
+    lang === 'en'
+      ? 'Download or import the high-accuracy offline speech pack (Qwen3-ASR) first.'
+      : '请先下载或导入高精度离线语音包 (Qwen3-ASR)',
+  )
   // Multilingual pack selection, failed offline SHA-256 import rollback, native bn/hi/auto phrase test,
   // and shared language sync between #launchAudio and Settings.
   await $('launchSpeechLang').selectOption('bn')
   assert.equal(await $('launchSpeechPack').inputValue(), 'multilingual')
   assert(await $('launchSpeechHotwordsBox').isHidden())
   assert(await $('checkPhrase').isDisabled())
+  assert.equal(
+    await $('phraseResult').innerText(),
+    lang === 'en' ? 'Download or import the multilingual offline speech pack first.' : '请先下载或导入多语言离线语音包',
+  )
   assert.match(await $('launchVoice').innerText(), /198 MB/)
   assert(await $('launchImportVoice').isVisible())
   await page.evaluate(() => { window.importError = '离线语音归档校验失败，请确认文件完整且为官方语音包' })
@@ -1006,6 +1017,7 @@ export async function checkIncrementalUI(browser, origin, lang) {
   assert.equal(await $('launchSpeechPack').inputValue(), 'zh-en')
   await page.waitForSelector('#launchVoiceState[data-ready=true]')
   assert(await $('checkPhrase').isEnabled())
+  assert((await $('phraseResult').innerText()).includes(phrase))
   // Import multilingual archive cleanly and verify native Bengali, Hindi and auto phrase tests have zero side effects.
   await $('launchSpeechLang').selectOption('bn')
   await page.evaluate(() => { delete window.importError; window.importResult = { voice: true, voiceSource: 'cache' } })

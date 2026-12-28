@@ -385,10 +385,12 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
         ` Esta prueba local no envía audio ni ejecuta comandos. Se detiene a los ${seconds} segundos.`,
     )
   }
-  const missingPack = () =>
-    currentSpeechPack() === 'multilingual'
-      ? t('请先下载或导入多语言离线语音包')
-      : t('请先安装离线语音包，再测试短语。')
+  const missingPack = () => {
+    const pack = currentSpeechPack()
+    if (pack === 'qwen3') return t('请先下载或导入高精度离线语音包 (Qwen3-ASR)')
+    if (pack === 'multilingual') return t('请先下载或导入多语言离线语音包')
+    return t('请先安装离线语音包，再测试短语。')
+  }
   const noSound = t('未检测到声音，请检查静音开关或更换输入设备。')
   const missed = t('没有听到测试短语，请靠近麦克风再说一次。')
 
