@@ -300,6 +300,10 @@ function pairedBatchType(pending) {
   return null
 }
 
+function differentFocus(previous, currentFocus) {
+  return currentFocus != null && previous?.[actionFocus] != null && previous[actionFocus] !== currentFocus
+}
+
 // Ignore intermediate moves/waits, including A-B-A and other short toggle loops.
 // Distinct verified OCR labels can legitimately occupy the same location.
 function repeatedInput(history, a, currentFocus = null, pending = null, frameChanged = false) {
@@ -310,8 +314,7 @@ function repeatedInput(history, a, currentFocus = null, pending = null, frameCha
   if (!clicks.has(a.name)) return false
   const recent = recentClicks(history)
   const match = recent.findLast((b) => {
-    if (currentFocus != null && b[actionFocus] != null && b[actionFocus] !== currentFocus)
-      return false
+    if (differentFocus(b, currentFocus)) return false
     if (a[ocrTarget] && b[ocrTarget] && a[ocrTarget].toLowerCase() !== b[ocrTarget].toLowerCase())
       return false
     return sameSpot(a, b)
@@ -379,6 +382,21 @@ function claimedAction(goal, answer) {
 // including interior points, without putting raw coordinates in the UI.
 const repeatKey = (a) => a.name === 'draw' ? JSON.stringify(a.points) : describe(a)
 
+// Match identical strokes in the same foreground app. Undo or delete permits a redraw.
+const DUP_DRAG_WINDOW = 24
+export function repeatedDrag(history, a, currentFocus) {
+  if (!Array.isArray(history) || a?.name !== 'drag') return -1
+  if (![a.x, a.y, a.x2, a.y2].every(Number.isFinite)) return -1
+  const started = Math.max(0, history.length - DUP_DRAG_WINDOW)
+  for (let i = history.length - 1; i >= started; i--) {
+    const b = history[i]
+    if (differentFocus(b, currentFocus)) continue
+    if (b?.name === 'key' && /^(primary\+z|ctrl\+z|primary\+y|delete|backspace)$/i.test(String(b.key || ''))) return -1
+    if (b?.name === 'drag' && b.x === a.x && b.y === a.y && b.x2 === a.x2 && b.y2 === a.y2) return i
+  }
+  return -1
+}
+
 function checkModelStep(task, a, config) {
   if (a.name === 'done') {
     const acted = task.history.some(isInput)
@@ -410,16 +428,23 @@ function checkModelStep(task, a, config) {
   const frameChanged = task.before != null && task.frame != null && task.frame !== task.before
   const repeatedClickOrType =
     repeatedInput(task.history, a, task.focus, task.pending, frameChanged) && !canRepeatClick(task, a, config)
-  if (repeatedNonClick || repeatedClickOrType) {
+  // Only flag a possible redraw when the planner can reconsider it.
+  const canRetry = canRecoverValidation(task, config) && !a[ocrTarget] && !isAxClick(a)
+  const dragRepeat = a.name === 'drag' && !a.review && canRetry ? repeatedDrag(task.history, a, task.focus) : -1
+  if (repeatedNonClick || repeatedClickOrType || dragRepeat >= 0) {
     const fallbackError = Error('检测到连续重复的动作，请接管或换个说法')
-    if (canRecoverValidation(task, config) && !a[ocrTarget] && !isAxClick(a)) {
-      const reason = clicks.has(a.name)
-        ? repeatedClickFeedback(task, a, config)
-        : a.name === 'type'
-          ? 'This text was already typed in the previous step. Check the current screen and move to the next unsatisfied step, or return done if finished.'
-          : scrollLoop
-            ? 'You have been scrolling back and forth without acting. Check earlierActionsSummary and completedActions notes for completed items, then act directly on the next visible unprocessed item or return done.'
-            : 'This action repeats previous steps. Re-read the current screen and choose a different action or control.'
+    if (canRetry) {
+      const reason = dragRepeat >= 0
+        ? 'This drag (' +
+          describe(a) +
+          ') is exactly the same as the drag in your recent history. Check the latest screenshot. If the requested effect is already visible, continue to the next step. If another drag is necessary, explain why in a "review" field.'
+        : clicks.has(a.name)
+          ? repeatedClickFeedback(task, a, config)
+          : a.name === 'type'
+            ? 'This text was already typed in the previous step. Check the current screen and move to the next unsatisfied step, or return done if finished.'
+            : scrollLoop
+              ? 'You have been scrolling back and forth without acting. Check earlierActionsSummary and completedActions notes for completed items, then act directly on the next visible unprocessed item or return done.'
+              : 'This action repeats previous steps. Re-read the current screen and choose a different action or control.'
       throw new StalePlan('validation', {
         data: { rejectedAction: describe(a), reason },
         fallbackError,
@@ -717,7 +742,7 @@ async function modelPlan(host, task, config, memory, signal, { focus, inputHeld,
     },
     canVerifyGoal: () => before != null && frame != null && frame !== before,
     assertNextStep: (next) =>
-      checkModelStep({ goal, revisions, history, before, frame, voice, flow: task.flow, focus: task.focus }, next, config),
+      checkModelStep({ goal, revisions, history, before, frame, voice, flow: task.flow, live: task.live, focus }, next, config),
     observe: ({ hash }) => {
       signal.throwIfAborted()
       if ((frame != null || task.verifiedTurn) && frame !== hash) discardObservation()
