@@ -63,6 +63,7 @@ import {
 } from './privacy-frame.mjs'
 import { describePrivacyScope, enumerateVisibleWindows, getPrivacyPlatformCapabilities } from './privacy-windows.mjs'
 import { createMacBackgroundRunner } from './mac-background.mjs'
+import { createNativeApproval } from './native-approval.mjs'
 import { createIsolatedWorkflowRunner } from './isolated-workflow.mjs'
 import { createQuickActionRunner, createQuickActionStore } from './quick-actions.mjs'
 import { createCapsuleLayoutManager, createCapsuleShellController } from './capsule-layout.mjs'
@@ -1244,33 +1245,15 @@ function currentPreferenceRecipient() {
   }
 }
 
-async function confirmNativeOperation(data) {
-  const owner = control
-  const revision = privacyGate.getRevision()
-  const assertAuthorized = () => {
-    if (!owner || owner !== control || owner.closed || !session.config.desktop ||
-        session.config.guide || session.config.dryRun || trayController?.captureBlocked() ||
-        privacyGate.getPolicy().corrupted || privacyGate.getRevision() !== revision) {
-      throw Error('需要有效的真实桌面控制授权')
-    }
-    owner.assertUnlocked()
-    owner.assertDisplay()
-  }
-  assertAuthorized()
-  const detail = JSON.stringify(data, null, 2)
-  if (!detail || detail.length > 4096) throw Error('无法完整预览原生操作')
-  const { response } = await dialog.showMessageBox(win, {
-    signal: owner.abortController.signal,
-    buttons: ['取消', '允许一次'],
-    defaultId: 0,
-    cancelId: 0,
-    message: '允许这次原生桌面操作？请核对操作、应用和文件。',
-    detail,
-  })
-  if (response !== 1) throw Error('已取消原生操作')
-  assertAuthorized()
-  return owner
-}
+const nativeApproval = createNativeApproval({
+  getControl: () => control,
+  getConfig: () => session.config,
+  getPrivacyGate: () => privacyGate,
+  captureBlocked: () => trayController?.captureBlocked(),
+  getWindow: () => win,
+  dialog,
+})
+const confirmNativeOperation = nativeApproval.confirm
 
 const macBg = createMacBackgroundRunner({
   scope: () => {
@@ -1408,10 +1391,15 @@ function computeCurrentCompanionPlacement() {
     clickThrough: Boolean(companionConfig.clickThrough),
   })
 }
+const macWorkflow = nativeApproval.workflow({
+  runner: macBg,
+  ready: () => canDictate() && !session.config.region && !demonstration && !arranging && !notesSearch,
+})
+
 let notesSearch
 async function backgroundNotes(query) {
   const owner = control
-  if (!canDictate() || session.config.region || demonstration || arranging || notesSearch)
+  if (!canDictate() || session.config.region || demonstration || arranging || notesSearch || macWorkflow.active)
     throw Error('请开启 macOS 整屏控制和本地辅助功能读取，并结束当前任务')
   const front = owner.focusToken()
   let returned = false
@@ -2190,6 +2178,7 @@ const host = {
     lastUndo = null
     followUpRouter?.cancel(reason || 'cancelled', { pauseIfActive: false })
     notesSearch?.abort()
+    macWorkflow.stop()
     selection?.close()
     grid.clear()
     endDemo()
@@ -4436,7 +4425,7 @@ function register() {
       if (trayController?.captureBlocked() && (
         ['configure', 'openPractice', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveSubmit', 'liveScreenShare', 'liveContinue', 'resume', 'workflowRun', 'workflowDisambiguate', 'quickActionRun', 'quickActionSubmitForm', 'quickActionResumePermission', 'nativeOps'].includes(op) ||
         (op === 'isolatedWorkflow' && data?.action === 'start') ||
-        (op === 'macBackground' && (data?.action === 'perform' || data?.action === 'notesSearch')) ||
+        (op === 'macBackground' && (data?.action === 'perform' || data?.action === 'workflow' || data?.action === 'notesSearch')) ||
         (op === 'oneShotGuide' && ['teachNext', 'resume', 'suggestWindow', 'fromSelection', 'chooseSuggestion'].includes(data?.action)) ||
         (op === 'documentTools' && ['pickFiles', 'run', 'commitPreview'].includes(data?.action)) ||
         (op === 'calendar' && ['authorize', 'commit', 'saveIcs'].includes(data?.action)) ||
@@ -5060,6 +5049,8 @@ function register() {
           const actionName = data?.action
           if (actionName === 'capabilities') return macBg.capabilities()
           if (actionName === 'diagnose') return macBg.diagnose(data?.request)
+          if (actionName === 'stopWorkflow' || actionName === 'workflow') return await macWorkflow.handle(data)
+          if (macWorkflow.active) throw Error('后台工作流正在运行')
           if (actionName === 'perform') {
             const owner = await confirmNativeOperation(data)
             const signal = owner.abortController.signal
@@ -5627,6 +5618,7 @@ else app.whenReady().then(async () => {
       if (session.task) session.stop('应用隐私规则已变更，旧审批已撤销', 'policy-revoked')
       control?.release()
       notesSearch?.abort()
+      macWorkflow.stop()
       selection?.close()
       arranging?.abort()
       workflowRunner?.cancelPendingParams()
