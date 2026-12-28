@@ -8,13 +8,17 @@ const C = (x = 600, y = 700) => ({ name: 'click', x, y })
 
 function harness(extra = {}, config = {}) {
   const actions = []
+  const reviews = []
   const session = new Session({ perform: (a) => actions.push(a), ...extra }, () => {})
   session.config = { ...session.config, ...config }
   // approve each pending drag, like a person clicking the confirmation
   session.publish = (state) => {
-    if (state.phase === 'review') queueMicrotask(() => session.review(state.id, true))
+    if (state.phase === 'review') {
+      reviews.push(state.id)
+      queueMicrotask(() => session.review(state.id, true))
+    }
   }
-  return { session, actions }
+  return { session, actions, reviews }
 }
 
 test('repeatedDrag: an identical drag within the last 24 actions is found; undo clears the flag', () => {
@@ -55,6 +59,42 @@ test('an identical drag repeated later gets one validation round with feedback',
   assert.equal(feedbacks.length, 1)
   assert.match(feedbacks[0].reason, /exactly the same as the drag/)
   assert.equal(actions.filter((a) => a.name === 'drag').length, 1)
+})
+
+for (const localOcr of [false, true]) {
+  test(localOcr ? 'local OCR can repeat a drag without a validation round' : 'identical drags in different apps are independent', async () => {
+    const { session, actions } = harness({
+      focusToken: () => !localOcr && actions.length >= 2 ? 'B' : 'A',
+      async plan(task) {
+        await task.observeAfterInput(async () => 'frame-' + actions.length, String)
+        const next = [D(), C(), D(), done][actions.length]
+        task.assertNextStep(next)
+        return [next]
+      },
+    }, { desktop: true, mode: 'vision', localOcr, fastClicks: true, countdown: false, quick: false })
+    await session.submit(localOcr ? 'Move the next item into place' : 'Adjust the slider in both apps')
+    assert.equal(session.state.phase, 'done')
+    assert.deepEqual(actions.map(a => a.name), ['drag', 'click', 'drag'])
+  })
+}
+
+test('a repeated drag with a review reason still requires approval', async () => {
+  let retries = 0
+  const { session, actions, reviews } = harness({
+    async plan(task) {
+      await task.observeAfterInput(async () => 'frame-' + task.history.length, String)
+      if (task.validationFeedback) {
+        retries++
+        return [{ ...D(), review: 'The first stroke is missing' }]
+      }
+      return [task.history.length < 2 ? D() : done]
+    },
+  }, { desktop: true, mode: 'vision', countdown: false, quick: false })
+  await session.submit('Draw a line')
+  assert.equal(session.state.phase, 'done')
+  assert.equal(retries, 1)
+  assert.deepEqual(actions.map(a => a.name), ['drag', 'drag'])
+  assert.equal(new Set(reviews).size, 2)
 })
 
 test('a drag from the same start point as the previous drag with another end point still runs', async () => {
