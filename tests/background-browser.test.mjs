@@ -923,6 +923,8 @@ test('desktop/background-browser.mjs stays physically isolated from control.mjs 
 test('real Electron dual-window focus isolation, scope/side-effect blocking, 5 states, and Stop cleanup', { timeout: 120000 }, async () => {
   const report = await runElectronBackgroundBrowserCheck({ timeoutMs: 90000 })
   assert.equal(report.ok, true)
+  assert.ok(report.windows.length >= 2)
+  for (const window of report.windows) assert.ok(window.closed >= window.opened, JSON.stringify(window))
   assert.equal(report.foregroundFocus.exactMatch, true)
   assert.equal(report.foregroundFocus.areaBlurDelta, 0)
   assert.equal(report.foregroundFocus.winBlurDelta, 0)

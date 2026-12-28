@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
+import { normalizeProgressState } from '../ui/progress-bubble.mjs'
 import { createActionPolicyGuard } from '../desktop/action-policy.mjs'
 import { createAppPolicyStore } from '../desktop/app-policy.mjs'
 import test from 'node:test'
@@ -78,6 +79,10 @@ test('goal verification reaches the receipt without rewriting dispatched steps',
   assert.equal(progress.receipt.verification, 'verified')
   assert.equal(progress.counts.verified, 0)
   assert.equal(progress.counts.dispatched, 1)
+  const card = normalizeProgressState(session.state, { locale: 'en' })
+  assert.equal(card.receipt.verification, 'verified')
+  assert.equal(card.receipt.mode, 'receipt')
+  assert.match(session.memory.at(-1).result, /目标已完成/)
 })
 
 test('a verified existing state needs no input and cannot verify a later task', async () => {
@@ -96,6 +101,7 @@ test('a verified existing state needs no input and cannot verify a later task', 
   await session.submit('Open settings?')
   assert.equal(session.state.progress.receipt.verification, 'unverified')
   assert.match(session.memory.at(-1).result, /未核实/)
+  assert.equal(normalizeProgressState(session.state, { locale: 'en' }).receipt.shortText, 'No action verified')
   assert.equal(summarizeStateForSpeech(session.state, {lang: 'en'}), 'Check the result.')
 })
 
@@ -183,4 +189,39 @@ test('an approval that settles after Stop releases exactly once', async () => {
   check.resolve({ allowed: true, ticket: 'late' })
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(released, ['late'])
+})
+
+test('a new observation in the same turn revokes a previous goal check', async () => {
+  const session = create({
+    async plan(task) {
+      task.observe({ hash: 'first' })
+      task.onGoalVerified()
+      task.observe({ hash: 'new' })
+      return response({ name: 'done', text: 'Done' })
+    },
+  })
+  await session.submit('Save the report')
+  assert.equal(session.state.phase, 'error')
+  assert.deepEqual(session.memory, [])
+})
+
+test('a read-only answer beginning with a past participle is preserved', async () => {
+  const session = create({
+    async plan() { return response({ name: 'done', text: 'Saved searches and Downloads' }) },
+  })
+  await session.submit('List the folders')
+  assert.equal(session.state.progress.receipt.answerText, 'Saved searches and Downloads')
+  assert.equal(summarizeStateForSpeech(session.state, { lang: 'en' }), 'Answer ready.')
+})
+
+test('preview mode never turns a model receipt into a successful memory', async () => {
+  const session = create({
+    async plan() { return response({ name: 'done', text: 'Done' }) },
+    perform() { assert.fail('unexpected input') },
+  })
+  session.config.dryRun = true
+  await session.submit('Click Save')
+  assert.equal(session.state.progress.receipt.verification, 'preview')
+  assert.equal(summarizeStateForSpeech(session.state, { lang: 'en' }), 'Preview complete.')
+  assert.deepEqual(session.memory, [])
 })

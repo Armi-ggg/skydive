@@ -349,6 +349,16 @@ async function createForegroundEditorWindow() {
   }
 }
 
+// The runner, not the last window, owns process exit. Otherwise an early
+// assertion can be swallowed as the editor is destroyed during cleanup.
+app.on('window-all-closed', () => {})
+const windows = []
+app.on('browser-window-created', (_, win) => {
+  const entry = { id: win.id, opened: Math.round(performance.now()) }
+  windows.push(entry)
+  win.once('closed', () => { entry.closed = Math.round(performance.now()) })
+})
+
 async function runChecks() {
   await app.whenReady()
   const servers = await startFixtureServers()
@@ -751,7 +761,7 @@ async function runChecks() {
       },
       verifiedStates: ['matched', 'no_results', 'unrelated', 'blocked', 'timeout'],
     }
-    console.log('BACKGROUND_BROWSER_REPORT ' + JSON.stringify(report))
+    return report
   } finally {
     try {
       if (editor?.win && !editor.win.isDestroyed()) editor.win.destroy()
@@ -767,11 +777,13 @@ async function runChecks() {
   }
 }
 
-runChecks()
-  .then(() => {
-    app.exit(0)
-  })
-  .catch((err) => {
-    console.error(err?.stack || err)
-    app.exit(1)
-  })
+runChecks().then(
+  report => {
+    const line = 'BACKGROUND_BROWSER_REPORT ' + JSON.stringify({ ...report, windows }) + '\n'
+    process.stdout.write(line, () => app.exit(0))
+  },
+  err => {
+    const detail = String(err?.stack || err) + '\nWindow lifetimes (ms): ' + JSON.stringify(windows) + '\n'
+    process.stderr.write(detail, () => app.exit(1))
+  },
+)
