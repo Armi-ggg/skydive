@@ -182,6 +182,83 @@ test('sheet.py satisfies 17 manifest operations (inspect/sort/summarize/fill/hig
   }
 })
 
+test('sorting orders slash dates by calendar and warns when day and month are ambiguous', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'skydive-xlsx-date-'))
+  try {
+    let n = 0
+    const sort = (values, order = 'asc') => {
+      const source = join(dir, `in-${++n}.csv`)
+      writeFileSync(source, 'due,id\n' + values.map((v, i) => `${v},${i}`).join('\n') + '\n')
+      const res = invokeSheet('sort', [source], join(dir, `out-${n}.csv`), { column: 'due', order })
+      assert.equal(res.ok, true)
+      return { values: res.result.preview.firstRows.map((r) => r[0]), warnings: res.result.warnings }
+    }
+    assert.deepEqual(sort(['02/01/2026', '15/12/2025', '']).values, ['15/12/2025', '02/01/2026', ''])
+    assert.deepEqual(sort(['02/01/2026', '15/12/2025'], 'desc').values, ['02/01/2026', '15/12/2025'])
+    assert.deepEqual(sort(['1/2/2026', '12/15/2025', '3/1/2025']).values, ['3/1/2025', '12/15/2025', '1/2/2026'])
+    assert.deepEqual(sort(['31/12/2024', '2024-01-01', '30/12/2024']).values, ['2024-01-01', '30/12/2024', '31/12/2024'])
+    assert.deepEqual(sort(['2025-01-01', '15/12/2024']).values, ['15/12/2024', '2025-01-01'])
+
+    const ambiguous = sort(['02/01/2026', '01/03/2025'])
+    assert.deepEqual(ambiguous.values, ['01/03/2025', '02/01/2026'])
+    assert.ok(ambiguous.warnings.some((w) => w.includes('日期')), ambiguous.warnings.join())
+    const mixed = sort(['15/12/2025', '12/15/2025'])
+    assert.ok(mixed.warnings.some((w) => w.includes('日期')), mixed.warnings.join())
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('XLSX sorting orders text slash dates together with real date cells', { skip: !HAS_OPENPYXL }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'skydive-xlsx-date-cells-'))
+  try {
+    const source = join(dir, 'in.xlsx')
+    execFileSync(python, ['-c', [
+      'import sys, openpyxl', 'from datetime import date', 'wb = openpyxl.Workbook()', 'ws = wb.active',
+      "for v in ['due', '02/01/2026', date(2025, 12, 31), '15/12/2025']: ws.append([v])", 'wb.save(sys.argv[1])',
+    ].join('\n'), source], { env: PY_ENV })
+    const res = invokeSheet('sort', [source], join(dir, 'out.xlsx'), { column: 'due' })
+    assert.equal(res.ok, true)
+    assert.deepEqual(res.result.preview.firstRows.map((r) => String(r[0]).slice(0, 10)),
+      ['15/12/2025', '2025-12-31', '02/01/2026'])
+    // A single text value can still establish the order alongside native dates.
+    execFileSync(python, ['-c', [
+      'import sys, openpyxl', 'wb = openpyxl.load_workbook(sys.argv[1])',
+      'wb.active.delete_rows(2)', 'wb.save(sys.argv[1])',
+    ].join('\n'), source], { env: PY_ENV })
+    const mixed = invokeSheet('sort', [source], join(dir, 'single.xlsx'), { column: 'due' })
+    assert.equal(mixed.ok, true)
+    assert.deepEqual(mixed.result.preview.firstRows.map((r) => String(r[0]).slice(0, 10)),
+      ['15/12/2025', '2025-12-31'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('date sorting ignores impossible dates as evidence and does not depend on the time zone', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'skydive-xlsx-date-edge-'))
+  try {
+    let n = 0
+    const sort = (values, TZ) => {
+      const source = join(dir, `in-${++n}.csv`)
+      writeFileSync(source, 'due,id\n' + values.map((v, i) => `${v},${i}`).join('\n') + '\n')
+      const out = JSON.parse(execFileSync(python, ['-c', [
+        'import json,sys', `sys.path.insert(0, ${JSON.stringify(join(process.cwd(), 'desktop', 'documents'))})`,
+        'import sheet', 'w=[]', 'v=json.loads(sys.argv[1])', "o=sheet._date_order(v,'due',w)",
+        'print(json.dumps([sorted(v,key=lambda x: sheet._sort_key(x,date_order=o)), len(w)]))',
+      ].join('\n'), JSON.stringify(values)], { env: { ...PY_ENV, ...(TZ && { TZ }) }, encoding: 'utf8' }))
+      return { values: out[0], warned: out[1] > 0 }
+    }
+    const invalid = sort(['01/02/2026', '02/01/2026', '31/02/2026'])
+    assert.equal(invalid.warned, true)
+    assert.deepEqual(invalid.values.slice(0, 2), ['01/02/2026', '02/01/2026'])
+    assert.deepEqual(sort(['31/12/2011', '30/12/2011'], 'Pacific/Apia').values, ['30/12/2011', '31/12/2011'])
+    assert.deepEqual(sort(['13/01/0001', '01/01/0001']).values, ['01/01/0001', '13/01/0001'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Python 500-row, formula-safety, macro-block, and external-text acceptance suite passes', { skip: !HAS_OPENPYXL }, () => {
   const out = execFileSync(python, [PY_TEST, '-v'], {
     env: PY_ENV,
