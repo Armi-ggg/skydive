@@ -122,7 +122,9 @@ async function run() {
           assert.equal(options.cancelId, 0)
           const { action, ...plan } = JSON.parse(options.detail)
           assert.deepEqual(plan, request)
-          return dialog.showMessageBox(parent, options)
+          // AppKit orders the hidden parent on screen for the sheet. Leaving
+          // it visible lets the next sheet take focus from the original app.
+          return dialog.showMessageBox(parent, options).finally(() => parent.hide())
         },
       },
     })
@@ -174,6 +176,7 @@ async function run() {
       }
       const result = await running
       await sheet('closed')
+      assert.equal(win.isVisible(), false, mode)
       if (interrupt || mode === 'stop-waiting') {
         assert.ok(stopped)
         assert.equal(await stopped, undefined)
