@@ -1882,6 +1882,148 @@ def _op_sort(inputs: list[Path], output: Path | None, options: dict[str, Any]) -
   raise DocumentToolError('UNSUPPORTED_FEATURE', f'不支持的表格文件格式: {ext}')
 
 
+def _excel_a1_range_match(ref: str) -> re.Match[str] | None:
+  """A cell-looking defined name can still sit outside Excel's A1 grid."""
+  match = re.fullmatch(r'(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?::(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*))?', ref)
+  if match:
+    for col, row in ((match.group(2), match.group(4)), (match.group(6), match.group(8))):
+      # XFD and 1048576 are the final column and row in an Excel worksheet.
+      if col is not None and (_col_to_index(col) > 16384 or len(row) > 7 or int(row) > 1048576):
+        return None
+  return match
+
+
+# openpyxl uses float(), which also accepts Excel names such as Inf and NaN.
+_EXCEL_NUMBER = re.compile(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
+
+
+def _is_static_workbook_name(ws, name: str) -> bool:
+  """Recognize only global names that keep their meaning on another sheet."""
+  from openpyxl.formula.tokenizer import Tokenizer, TokenizerError
+
+  normalized = name.casefold()
+  # Excel resolves names case-insensitively, preferring the sheet scope.
+  # A local name would lose that scope in the newly created sheet.
+  if any(key.casefold() == normalized for key in ws.defined_names):
+    return False
+  matches = [definition for key, definition in ws.parent.defined_names.items()
+             if key.casefold() == normalized and definition.localSheetId is None]
+  if len(matches) != 1:
+    return False
+  value = matches[0].attr_text
+  if not isinstance(value, str) or not value.strip():
+    return False
+  value = value.strip()
+  try:
+    tokens = Tokenizer(value if value.startswith('=') else '=' + value).items
+  except TokenizerError:
+    return False
+
+  # A numeric literal (including a signed number) is independent of the
+  # current sheet and the cell holding the formula.
+  if len(tokens) == 2 and tokens[0].type == 'OPERATOR-PREFIX' and tokens[0].value in ('+', '-'):
+    return tokens[1].subtype == 'NUMBER' and bool(_EXCEL_NUMBER.fullmatch(tokens[1].value))
+  if len(tokens) != 1 or tokens[0].type != 'OPERAND':
+    return False
+  token = tokens[0]
+  if token.subtype == 'NUMBER':
+    return bool(_EXCEL_NUMBER.fullmatch(token.value))
+  if token.subtype != 'RANGE' or '!' not in token.value or '[' in token.value or ']' in token.value:
+    return False
+
+  # Only a fully absolute A1 reference to a worksheet in this workbook is
+  # context-independent. Do not accept relative, external or dynamic names.
+  sheet_name, address = token.value.rsplit('!', 1)
+  match = _excel_a1_range_match(address)
+  if not match or match.group(1) != '$' or match.group(3) != '$':
+    return False
+  if match.group(6) is not None and (match.group(5) != '$' or match.group(7) != '$'):
+    return False
+  if sheet_name.startswith("'") and sheet_name.endswith("'"):
+    sheet_name = _strip_sheet_quotes(sheet_name[1:-1])
+  return any(title.casefold() == sheet_name.casefold() for title in ws.parent.sheetnames)
+
+
+def _relocate_filtered_formula(cell, row_map: dict[int, int], min_col: int, max_col: int) -> str:
+  """Map references to cells actually copied into a newly filtered worksheet."""
+  from openpyxl.formula.tokenizer import Tokenizer, TokenizerError
+
+  formula = cell.value
+
+  def unsupported(ref: Any):
+    raise DocumentToolError(
+      'UNMAINTAINABLE_FORMULA',
+      f'单元格 {cell.parent.title}!{cell.coordinate} 的公式引用 {sanitize_text(ref, 80)} 无法映射到筛选后的新表格，已停止操作',
+      {'sheet': cell.parent.title, 'cell': cell.coordinate, 'ref': sanitize_text(ref, 160)},
+    )
+
+  if not isinstance(formula, str):
+    unsupported(formula.__class__.__name__)
+  stripped = _STRING_LITERAL_RE.sub('""', formula)
+  if '[' in stripped or ']' in stripped or _DYNAMIC_REF_FUNC_RE.search(stripped):
+    unsupported(formula)
+
+  # Tokenize instead of scanning the formula text: LOG10 is a function, and
+  # a quoted cell address is literal text. Neither should be relocated.
+  try:
+    tokens = Tokenizer(formula).items
+  except TokenizerError:
+    unsupported(formula)
+
+  def map_cell(col_abs: str, col: str, row_abs: str, row: str, ref: str) -> tuple[str, int, int]:
+    old_col, old_row = _col_to_index(col), int(row)
+    if not min_col <= old_col <= max_col or old_row not in row_map:
+      unsupported(ref)
+    new_row = row_map[old_row]
+    return f'{col_abs}{_index_to_col(old_col - min_col + 1)}{row_abs}{new_row}', old_row, new_row
+
+  parts = []
+  for token in tokens:
+    ref = token.value
+    # Tokenizer can label an entire reference-plus-function opener
+    # like C3:INDEX( as FUNC. Dynamic range endpoints cannot be mapped by
+    # this copier; rejecting such tokens prevents leaving hidden cells
+    # at their old coordinates. Plain FUNC tokens remain intact.
+    if token.type == 'FUNC' and token.subtype == 'OPEN':
+      if ':' in ref or '$' in ref.rsplit('!', 1)[-1]:
+        unsupported(ref)
+    if token.subtype == 'NUMBER' and not _EXCEL_NUMBER.fullmatch(ref):
+      unsupported(ref)
+    if token.type != 'OPERAND' or token.subtype != 'RANGE':
+      parts.append(ref)
+      continue
+    if ref.startswith(':') or ref.endswith(':'):
+      unsupported(ref)
+    if '!' in ref:
+      # A complete explicitly qualified reference still points to its
+      # original worksheet, which remains present and unchanged.
+      parts.append(ref)
+      continue
+    match = _excel_a1_range_match(ref)
+    if not match:
+      if _is_static_workbook_name(cell.parent, ref):
+        parts.append(ref)
+        continue
+      unsupported(ref)
+    first, old_start, new_start = map_cell(*match.groups()[:4], ref)
+    if match.group(6) is not None:
+      last, old_end, new_end = map_cell(*match.groups()[4:], ref)
+      # A range crossing a discarded row would change its membership. Do
+      # not silently turn it into a smaller range in the copied table.
+      if old_end - old_start != new_end - new_start:
+        unsupported(ref)
+      first += ':' + last
+    parts.append(first)
+  return '=' + ''.join(parts)
+
+
+def _copy_filtered_cell(dst_cell, source_cell, row_map: dict[int, int], min_col: int, max_col: int) -> None:
+  snap = _snapshot_cell(source_cell)
+  if snap['data_type'] == 'f':
+    snap['value'] = _relocate_filtered_formula(source_cell, row_map, min_col, max_col)
+  _restore_cell(dst_cell, snap)
+
+
 def _op_filter(inputs: list[Path], output: Path | None, options: dict[str, Any]) -> dict[str, Any]:
   if not inputs:
     raise DocumentToolError('INVALID_INPUT', 'filter 需要至少一个输入文件')
@@ -1964,15 +2106,16 @@ def _op_filter(inputs: list[Path], output: Path | None, options: dict[str, Any])
         if dest_name in wb.sheetnames:
           raise DocumentToolError('INVALID_OPTIONS', f'目标工作表 "{dest_name}" 已存在，请换一个工作表名以避免覆盖')
         dst = wb.create_sheet(title=dest_name)
+        copied_rows = ([header_row] if header_row >= 1 else []) + matched_rows
+        row_map = {orig_r: new_r for new_r, orig_r in enumerate(copied_rows, start=1)}
         write_r = 1
         if header_row >= 1:
           for offset_c, c in enumerate(range(min_col, max_col + 1), start=1):
-            _restore_cell(dst.cell(row=write_r, column=offset_c), _snapshot_cell(ws.cell(row=header_row, column=c)))
+            _copy_filtered_cell(dst.cell(row=write_r, column=offset_c), ws.cell(row=header_row, column=c), row_map, min_col, max_col)
           write_r += 1
         for orig_r in matched_rows:
           for offset_c, c in enumerate(range(min_col, max_col + 1), start=1):
-            snap = _snapshot_cell(ws.cell(row=orig_r, column=c))
-            _restore_cell(dst.cell(row=write_r, column=offset_c), snap, old_row=orig_r, new_row=write_r, sheet_name=ws.title)
+            _copy_filtered_cell(dst.cell(row=write_r, column=offset_c), ws.cell(row=orig_r, column=c), row_map, min_col, max_col)
           dst.row_dimensions[write_r].height = ws.row_dimensions[orig_r].height
           write_r += 1
         for offset_c, c in enumerate(range(min_col, max_col + 1), start=1):
