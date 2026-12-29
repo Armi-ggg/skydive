@@ -155,7 +155,7 @@ export function openaiRealtimeTools() {
   const actionProps = {
     name: {
       type: 'string',
-      description: 'Action name: terminal, click, doubleClick, rightClick, type, key, drag, scroll, move, mark, clear, wait, done. terminal fields: shell (powershell or cmd), command, optional timeoutMs.',
+      description: 'Action name: terminal, click, doubleClick, rightClick, type, key, drag, scroll, move, mark, clear, wait, done. terminal fields: shell (powershell or cmd), command, optional cwd and timeoutMs.',
     },
     points: { type: 'array', items: { type: 'array', items: { type: 'integer' } } },
     messageReview: {
@@ -170,7 +170,7 @@ export function openaiRealtimeTools() {
   for (const field of ['x', 'y', 'x2', 'y2', 'width', 'height', 'dx', 'dy', 'ms', 'timeoutMs']) {
     actionProps[field] = { type: 'integer' }
   }
-  for (const field of ['text', 'key', 'shape', 'color', 'label', 'review', 'shell', 'command']) {
+  for (const field of ['text', 'key', 'shape', 'color', 'label', 'review', 'shell', 'command', 'cwd']) {
     actionProps[field] = { type: 'string' }
   }
   return [
