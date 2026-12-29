@@ -637,7 +637,11 @@ export function toPoint({ x, y }, rect) {
 export function describe(a) {
   if (a.name === 'terminal') {
     const command = String(a.command || '').replace(/\s+/g, ' ').trim()
-    return `Run ${a.shell === 'cmd' ? 'CMD' : 'PowerShell'}: ${command.slice(0, 180)}${command.length > 180 ? '…' : ''}`
+    const output = [a.result?.stdout, a.result?.stderr].filter(Boolean).join(' ').slice(0, 600)
+    const status = a.result ? ' · exit ' + a.result.exitCode : ''
+    return 'Run ' + (a.shell === 'cmd' ? 'CMD' : 'PowerShell') + ': ' +
+      command.slice(0, 180) + (command.length > 180 ? '…' : '') + status +
+      (output ? ' · output: ' + output : '')
   }
   const names = {
     click: '点击',
