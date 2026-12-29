@@ -376,7 +376,7 @@ export function isMetadataAction(input) {
 const WRAPPED_NAME_FIELDS = ['action', 'type', 'verb', 'event', 'command']
 const KNOWN_ACTION_NAMES = new Set([
   'move', 'click', 'doubleClick', 'rightClick', 'clear', 'drag', 'arrow', 'draw',
-  'mark', 'scroll', 'type', 'key', 'wait', 'movePanel', 'done',
+  'mark', 'scroll', 'type', 'key', 'wait', 'movePanel', 'terminal', 'done',
 ])
 function namedAction(name, fields) {
   for (const field of Object.keys(fields)) {
@@ -483,6 +483,14 @@ export function action(input) {
         a.x = number(input.x)
         a.y = number(input.y)
       }
+      break
+    }
+    case 'terminal': {
+      const shell = input.shell ?? 'powershell'
+      if (!['powershell', 'cmd'].includes(shell)) throw Error('不支持的终端类型')
+      a.shell = shell
+      a.command = string(input.command, 6000, { multiline: true, nonblank: true })
+      a.timeoutMs = number(input.timeoutMs ?? 30000, 1000, 120000)
       break
     }
     case 'type':
@@ -627,6 +635,10 @@ export function toPoint({ x, y }, rect) {
 }
 
 export function describe(a) {
+  if (a.name === 'terminal') {
+    const command = String(a.command || '').replace(/\s+/g, ' ').trim()
+    return `Run ${a.shell === 'cmd' ? 'CMD' : 'PowerShell'}: ${command.slice(0, 180)}${command.length > 180 ? '…' : ''}`
+  }
   const names = {
     click: '点击',
     doubleClick: '双击',
