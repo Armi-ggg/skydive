@@ -102,7 +102,68 @@ function recoveryControls(session, signal) {
   }
 }
 
-export function submitLiveProposal(session, entry) {
+
+export async function waitForLivePlayback(live, signal) {
+  while (live?.status?.().speaking) {
+    signal?.throwIfAborted()
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(done, 40)
+      function done() {
+        signal?.removeEventListener('abort', abort)
+        resolve()
+      }
+      function abort() {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
+        reject(signal.reason instanceof Error ? signal.reason : Error('Playback wait cancelled'))
+      }
+      signal?.addEventListener('abort', abort, { once: true })
+    })
+  }
+  signal?.throwIfAborted()
+  return true
+}
+
+export function submitLiveProposal(session, entry, live = null) {
+  return new Promise((resolve) => {
+    // The dispatcher and cancellation path must see the same execution state.
+    entry.settle = resolve
+    entry.abortController.signal.addEventListener(
+      'abort',
+      () => {
+        if (session.task?.live === entry) {
+          const reason = entry.abortController.signal.reason?.message
+          const task = session.task
+          if (entry.onInterruptedInput && task.inputInFlight === 'type' && task.inputRecoveryToken &&
+              (reason === 'barge_in' || reason === 'server_interrupted' || reason === 'tool_cancelled')) {
+            session.takeOver('输入已暂停，可在本机核验后继续')
+            entry.onInterruptedInput(recoveryControls(session, entry.abortController.signal))
+          } else session.stop(undefined, 'cancelled')
+        }
+        const acted = Array.isArray(entry.executedActions) && entry.executedActions.some(isLiveInput)
+        if (entry.inputStarted || acted) {
+          resolve({
+            status: 'unknown',
+            reason: entry.inputStarted ? 'interrupted_in_flight' : 'interrupted_after_action',
+            executed: acted,
+            uncertain: true,
+            executedActions: entry.executedActions ?? [],
+          })
+          return
+        }
+        resolve({ status: 'cancelled', reason: 'cancelled', executed: false })
+      },
+      { once: true },
+    )
+    void waitForLivePlayback(live, entry.abortController.signal).then(() => {
+      if (!entry.abortController.signal.aborted) session.submit(entry.goal, { voice: true, live: entry })
+    }).catch((error) => {
+      if (!entry.abortController.signal.aborted) resolve({
+        status: 'failed', reason: 'playback_wait_failed', error: error?.message || 'Playback did not finish', executed: false,
+      })
+    })
+  })
+}
   return new Promise((resolve) => {
     // The dispatcher and cancellation path must see the same execution state.
     entry.settle = resolve
