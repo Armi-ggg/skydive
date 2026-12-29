@@ -3231,7 +3231,7 @@ async function planLiveProposal(task, signal) {
       throw Error('实时语音轮次已失效，已取消操作')
     }
     const hasInput = live.actions.some((a) => !visibleOnly.has(a.name))
-    const terminalOnly = live.actions.every((a) => a.name === 'terminal' || visibleOnly.has(a.name))
+    const terminalOnly = live.actions.some((a) => a.name === 'terminal') && live.actions.every((a) => a.name === 'terminal' || a.name === 'done')
     if (hasInput && task.config.mode === 'local') {
       throw Error('纯本地模式下禁止通过云端 Live 执行桌面输入')
     }
