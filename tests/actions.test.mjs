@@ -889,3 +889,28 @@ test('model shorthand retains review fields and rejects conflicting action names
     { name: null, key: 'enter' },
   ]) assert.throws(() => parse(conflict), /动作格式无效/)
 })
+
+
+test('direct terminal actions validate their shell and always require explicit per-command review', () => {
+  const command = action({ name: 'terminal', command: 'Get-Date', timeoutMs: 5000 })
+  assert.deepEqual(command, {
+    name: 'terminal',
+    shell: 'powershell',
+    command: 'Get-Date',
+    timeoutMs: 5000,
+  })
+  assert.equal(assessSafetyFloor(command).reason, 'terminal-command')
+  assert.equal(evaluateApproval(command, { desktop: false }).requiresReview, true)
+  const turbo = evaluateApproval(action({ name: 'terminal', shell: 'cmd', command: 'ver' }), {
+    desktop: true,
+    askPolicy: 'turbo',
+    brain: 'single',
+  })
+  assert.equal(turbo.requiresReview, true)
+  assert.equal(turbo.allowCountdown, false)
+  assert.equal(turbo.reuseApproval, false)
+  assert.match(describe(command), /PowerShell: Get-Date/)
+  assert.throws(() => action({ name: 'terminal', shell: 'bash', command: 'date' }), /不支持的终端类型/)
+  assert.throws(() => action({ name: 'terminal', command: '   ' }), /文字为空/)
+  assert.throws(() => action({ name: 'terminal', command: 'Get-Date', timeoutMs: 500 }), /超出范围/)
+})
