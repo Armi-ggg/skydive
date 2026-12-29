@@ -453,7 +453,7 @@ export class LiveSession {
     if (!this.ready || this.closed || !this.micActive || !samples?.length) return false
     const chunks = this.speechGate.push(samples)
     if (!chunks.length) return false
-    if (this.speaking && !this.autoBargeIn) {
+    if ((this.speaking || this.pendingCalls.size > 0 || this.protocol?.busy) && !this.autoBargeIn) {
       this.#queueDeferredSpeech(chunks)
       return true
     }
@@ -463,7 +463,7 @@ export class LiveSession {
   }
 
   #queueDeferredSpeech(chunks) {
-    const limit = LIVE_INPUT_SAMPLE_RATE * 8
+    const limit = LIVE_INPUT_SAMPLE_RATE * 30
     for (const chunk of chunks) {
       const copy = Float32Array.from(chunk)
       this.deferredSpeech.push(copy)
@@ -527,7 +527,7 @@ export class LiveSession {
   }
 
   #flushDeferredSpeech() {
-    if (this.speaking || this.pendingCalls.size || !this.ready || this.closed || !this.micActive || !this.deferredSpeech.length) return false
+    if (this.speaking || this.pendingCalls.size || this.protocol?.busy || !this.ready || this.closed || !this.micActive || !this.deferredSpeech.length) return false
     const chunks = this.deferredSpeech
     this.deferredSpeech = []
     this.deferredSpeechSamples = 0
