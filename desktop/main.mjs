@@ -2174,6 +2174,11 @@ const host = {
   async perform(a, cfg, signal, assertFocus, beforePress, verifyAx, reportInputProgress) {
     const started = performance.now()
     if (a.name === 'terminal') {
+      if (cfg.dryRun) {
+        a.result = { preview: true, exitCode: null, stdout: '', stderr: '' }
+        send('terminalResult', { preview: true, shell: a.shell, command: a.command })
+        return
+      }
       const result = await runWindowsTerminalCommand(a, signal)
       signal.throwIfAborted()
       a.result = { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, outputTruncated: result.outputTruncated }
