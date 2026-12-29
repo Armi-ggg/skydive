@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { CONTINUATION_POLICY, LiveGoal, continuation, panelRevision, target } from './interruption.mjs'
 import { createHash, randomInt, randomUUID } from 'node:crypto'
+import { LocalSpeechGate } from './audio-gate.mjs'
 import { localControl } from '../voice-intent.mjs'
 import { questionKind } from '../../src/paused-questions.mjs'
 import { visibleOnly } from '../../src/actions.mjs'
@@ -103,7 +104,7 @@ export class LiveSession {
       frameIntervalMs = DEFAULT_FRAME_INTERVAL_MS,
       maxFrameAgeMs = DEFAULT_MAX_FRAME_AGE_MS,
       startTimeoutMs = DEFAULT_START_TIMEOUT_MS,
-      autoBargeIn = true,
+      autoBargeIn = false,
       tagFrame,
       Socket = globalThis.WebSocket,
     } = {},
@@ -146,6 +147,9 @@ export class LiveSession {
     this.lastFrameSentAt = -Infinity
     this.lastFrameHash = ''
     this.bargeInSamples = 0
+    this.speechGate = new LocalSpeechGate({ sampleRate: LIVE_INPUT_SAMPLE_RATE })
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
 
     // Remember every call ID across the lifetime of this controller (including
     // across reconnects) so replayed tool calls can never execute twice.
@@ -292,6 +296,9 @@ export class LiveSession {
     this.playbackDrained = false
     this.turnGenerationComplete = false
     this.bargeInSamples = 0
+    this.speechGate.reset()
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
     this.#emitState()
 
     const deferred = (this.readyDeferred = Promise.withResolvers())
@@ -394,6 +401,9 @@ export class LiveSession {
     if (!this.micActive) {
       this.#pauseLocalInput()
       this.bargeInSamples = 0
+      this.speechGate.reset()
+      this.deferredSpeech = []
+      this.deferredSpeechSamples = 0
       if (this.liveGoal) this.liveGoal.pendingSpeech = null
     }
     this.#emitState()
@@ -441,26 +451,48 @@ export class LiveSession {
 
   pushAudio(samples) {
     if (!this.ready || this.closed || !this.micActive || !samples?.length) return false
+    const chunks = this.speechGate.push(samples)
+    if (!chunks.length) return false
+    if (this.speaking && !this.autoBargeIn) {
+      this.#queueDeferredSpeech(chunks)
+      return true
+    }
+    let sent = false
+    for (const chunk of chunks) sent = this.#sendAudioChunk(chunk) || sent
+    return sent
+  }
+
+  #queueDeferredSpeech(chunks) {
+    const limit = LIVE_INPUT_SAMPLE_RATE * 8
+    for (const chunk of chunks) {
+      const copy = Float32Array.from(chunk)
+      this.deferredSpeech.push(copy)
+      this.deferredSpeechSamples += copy.length
+    }
+    while (this.deferredSpeechSamples > limit && this.deferredSpeech.length) {
+      this.deferredSpeechSamples -= this.deferredSpeech.shift().length
+    }
+  }
+
+  #sendAudioChunk(samples) {
+    if (!samples?.length || !this.ready || this.closed || !this.micActive) return false
     if ((this.socket?.bufferedAmount ?? 0) > MAX_BUFFERED_BYTES) {
       this.#handleDisconnect(this.name + ' 连接拥塞，已停止收音', true)
       return false
     }
-    // Qwen can be waiting for a fresh frame between calls with no request in flight.
-    // Keep listening for interruptions, but never interrupt the user's own recording.
     const awaitingResponse = this.protocol?.busy && !this.protocol.recording
     const canInterrupt = this.autoBargeIn && (this.speaking || this.pendingCalls.size > 0 || awaitingResponse)
     const awaitingSpeech = this.screenSharing && this.#awaitingSharedSpeech
     if (canInterrupt || this.liveGoal?.paused || awaitingSpeech) {
       let sum = 0
       for (let i = 0; i < samples.length; i++) {
-        const s = Number(samples[i]) || 0
-        sum += s * s
+        const sample = Number(samples[i]) || 0
+        sum += sample * sample
       }
       const rms = Math.sqrt(sum / samples.length)
       const speech = this.liveGoal?.paused && this.liveGoal.pendingSpeech
       if (rms < BARGE_IN_RMS) {
         this.bargeInSamples = 0
-        // Keep the prefix for delayed transcripts until the next speech onset.
         if (speech) speech.ended = true
       } else if (canInterrupt || !speech || speech.ended) {
         this.bargeInSamples += samples.length
@@ -468,12 +500,8 @@ export class LiveSession {
           this.bargeInSamples = 0
           if (canInterrupt) this.interrupt('barge_in')
           if (awaitingSpeech) this.#awaitingSharedSpeech = false
-          // Gemini has no committed item ID. Require new local speech
-          // before a transcript can change the paused request.
           if (this.liveGoal?.paused) {
             const pending = this.liveGoal.pendingSpeech
-            // A delayed final fragment can complete the edit, but cannot
-            // authorize a compound resume across two speech onsets.
             this.liveGoal.pendingSpeech = pending?.finished === false
               ? { ...pending, ended: false, crossedSilence: true }
               : { text: '' }
@@ -481,7 +509,6 @@ export class LiveSession {
           }
         }
       } else if (speech.samplesAfterEdit !== undefined) {
-        // A provisional edit can still be part of the same utterance.
         speech.samplesAfterEdit += samples.length
       }
     } else {
@@ -498,6 +525,17 @@ export class LiveSession {
       },
     })
   }
+
+  #flushDeferredSpeech() {
+    if (this.speaking || !this.ready || this.closed || !this.micActive || !this.deferredSpeech.length) return false
+    const chunks = this.deferredSpeech
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
+    let sent = false
+    for (const chunk of chunks) sent = this.#sendAudioChunk(chunk) || sent
+    return sent
+  }
+
 
   sendFrame(dataUrl, meta = {}) {
     if (!this.ready || this.closed || !this.screenSharing) return null
@@ -582,6 +620,7 @@ export class LiveSession {
     this.playbackEndAt = 0
     this.speaking = false
     this.#emitState()
+    this.#flushDeferredSpeech()
     return true
   }
 
@@ -630,6 +669,7 @@ export class LiveSession {
     this.liveGoal?.pause(active?.frameContext ?? this.frameContext, this.speaking, active)
     this.protocol?.interrupt()
     this.stopAudio(reason)
+    this.#flushDeferredSpeech()
     this.#advanceTurn()
     this.cancelPendingCalls(reason)
     this.handlers.onInterrupt?.({ reason, sessionId: this.sessionId, turnId: this.turnId })
@@ -1294,6 +1334,9 @@ export class LiveSession {
     this.closed = true
     this.ready = false
     this.state = 'disconnected'
+    this.speechGate.reset()
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
     this.micActive = false
     this.screenSharing = false
     this.frameContext = null
@@ -1320,6 +1363,9 @@ export class LiveSession {
     this.closed = true
     this.ready = false
     this.state = 'closed'
+    this.speechGate.reset()
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
     this.micActive = false
     this.screenSharing = false
     this.frameContext = null
