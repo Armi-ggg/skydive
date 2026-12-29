@@ -565,7 +565,7 @@ export function evaluateApproval(a, config, ctx = {}) {
       policy,
       requiresReview: true,
       safetyFloor: 'terminal-command',
-      reviewReason: FLOOR_MESSAGES['terminal-command'] + '\\n' + (a.shell === 'cmd' ? 'CMD' : 'PowerShell') + ':\\n' + a.command,
+      reviewReason: FLOOR_MESSAGES['terminal-command'] + '\n' + (a.shell === 'cmd' ? 'CMD' : 'PowerShell') + ':\n' + a.command,
       allowCountdown: false,
       allowGrouped: false,
       reuseApproval: false,
