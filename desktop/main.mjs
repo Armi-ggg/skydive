@@ -3231,13 +3231,14 @@ async function planLiveProposal(task, signal) {
       throw Error('实时语音轮次已失效，已取消操作')
     }
     const hasInput = live.actions.some((a) => !visibleOnly.has(a.name))
+    const terminalOnly = live.actions.every((a) => a.name === 'terminal' || visibleOnly.has(a.name))
     if (hasInput && task.config.mode === 'local') {
       throw Error('纯本地模式下禁止通过云端 Live 执行桌面输入')
     }
-    if (hasInput && (!control || !active.screenSharing)) {
+    if (hasInput && !terminalOnly && (!control || !active.screenSharing)) {
       throw Error('未开启画面共享，禁止执行桌面输入')
     }
-    if (control) {
+    if (control && !terminalOnly) {
       const frame = await observeFrame(task, signal, true)
       signal.throwIfAborted()
       if (
@@ -3440,7 +3441,7 @@ async function startLive(options = {}) {
             if (openaiRealtime !== live || !live.isCallCurrent(entry)) {
               return { status: 'cancelled', reason: 'stale_turn', executed: false }
             }
-            return submitRealtimeProposal(session, entry)
+            return submitRealtimeProposal(session, entry, live)
           },
           onAnnotate(entry) {
             if (openaiRealtime === live) showLiveMarks(entry)
@@ -3502,7 +3503,7 @@ async function startLive(options = {}) {
           if (sharedLive !== live || !live.isCallCurrent(entry)) {
             return { status: 'cancelled', reason: 'stale_turn', executed: false }
           }
-          return submitLiveProposal(session, entry)
+          return submitLiveProposal(session, entry, live)
         },
         onAnnotate(entry) {
           if (sharedLive === live) showLiveMarks(entry)
