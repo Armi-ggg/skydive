@@ -928,6 +928,10 @@ function render(state) {
       $('why').textContent = text
     } else if (state.taskReview) {
       $('why').textContent = t('允许本条指令在当前应用连续输入文字和使用导航键。需复核的点击和提交将另行确认。')
+    } else if (state.terminalCommand) {
+      const terminal = state.terminalCommand
+      $('why').textContent = (terminal.shell === 'cmd' ? 'CMD' : 'PowerShell') +
+        (terminal.cwd ? ' · ' + terminal.cwd : '') + '\n\n' + terminal.command
     } else if (ms) {
       const deadline = performance.now() + ms
       const tick = () => {
