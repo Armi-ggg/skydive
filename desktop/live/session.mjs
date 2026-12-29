@@ -527,7 +527,7 @@ export class LiveSession {
   }
 
   #flushDeferredSpeech() {
-    if (this.speaking || !this.ready || this.closed || !this.micActive || !this.deferredSpeech.length) return false
+    if (this.speaking || this.pendingCalls.size || !this.ready || this.closed || !this.micActive || !this.deferredSpeech.length) return false
     const chunks = this.deferredSpeech
     this.deferredSpeech = []
     this.deferredSpeechSamples = 0
@@ -672,6 +672,7 @@ export class LiveSession {
     this.#flushDeferredSpeech()
     this.#advanceTurn()
     this.cancelPendingCalls(reason)
+    this.#flushDeferredSpeech()
     this.handlers.onInterrupt?.({ reason, sessionId: this.sessionId, turnId: this.turnId })
     this.#emitState()
   }
@@ -1006,6 +1007,7 @@ export class LiveSession {
       // the new utterance. Only a normal turn boundary can end "continue".
       if (this.#localInput?.requested) void this.#resumeInput()
       this.#emitState()
+      this.#flushDeferredSpeech()
     }
   }
 
