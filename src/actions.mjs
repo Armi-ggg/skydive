@@ -640,7 +640,7 @@ export function describe(a) {
     const output = [a.result?.stdout, a.result?.stderr].filter(Boolean).join(' ').slice(0, 600)
     const status = a.result ? ' · exit ' + a.result.exitCode : ''
     return 'Run ' + (a.shell === 'cmd' ? 'CMD' : 'PowerShell') + ': ' +
-      command.slice(0, 180) + (command.length > 180 ? '…' : '') + status +
+      command + status +
       (output ? ' · output: ' + output : '')
   }
   const names = {
