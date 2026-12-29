@@ -153,6 +153,7 @@ export function requestText(task) {
     practiceCanvasControls: task.controls,
     ...(uiControls ? { uiControls } : {}),
     ...(task.observerContext ? { recentScreenEvents: task.observerContext } : {}),
+    ...(task.terminalResult ? { latestTerminalResult: task.terminalResult } : {}),
     currentRequest: task.goal,
     ...(hints.length && { termHints: hints }),
     ...(task.config.fastDecision && { stepVerification: true }),
