@@ -4767,6 +4767,8 @@ if (native) {
         if (res?.sampleRate) {
           await openMic(res.sampleRate, {
             deviceId: micDeviceId,
+            readinessTimeoutMs: 4000,
+            autoReconnect: { maxAttempts: 5, retryDelayMs: 500, fallbackToDefault: true },
             onFallback() {
               micDeviceId = ''
               saveMicDeviceId('')
