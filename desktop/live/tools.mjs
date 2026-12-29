@@ -184,6 +184,17 @@ export function formatToolOutcome(outcome) {
   const executedActions = Array.isArray(outcome?.executedActions)
     ? outcome.executedActions.map((a) => ({ name: a.name }))
     : []
+  const terminalResults = Array.isArray(outcome?.executedActions)
+    ? outcome.executedActions.filter((a) => a?.name === 'terminal' && a.result).slice(-3).map((a) => ({
+        shell: a.shell,
+        command: String(a.command || '').slice(0, 180),
+        exitCode: a.result.exitCode,
+        stdout: String(a.result.stdout || '').slice(0, 4000),
+        stderr: String(a.result.stderr || '').slice(0, 2000),
+        outputTruncated: a.result.outputTruncated === true,
+      }))
+    : []
+  const terminalData = terminalResults.length ? { terminalResults } : {}
   const unexecutedActions = Array.isArray(outcome?.unexecutedActions)
     ? outcome.unexecutedActions.map((a) => ({ name: a.name }))
     : []
@@ -198,6 +209,7 @@ export function formatToolOutcome(outcome) {
       executed: true,
       verified: true,
       executedActions,
+      ...terminalData,
     }
   }
   if (status === 'partial') {
@@ -208,6 +220,7 @@ export function formatToolOutcome(outcome) {
       verified: outcome?.verified !== false,
       executedActions,
       unexecutedActions,
+      ...terminalData,
     }
   }
   const safeStatus = ['rejected', 'cancelled', 'failed', 'unknown'].includes(status) ? status : 'unknown'
@@ -219,5 +232,6 @@ export function formatToolOutcome(outcome) {
     ...(safeStatus === 'unknown' ? { uncertain: true } : {}),
     ...(typeof outcome?.error === 'string' && outcome.error ? { detail: outcome.error.slice(0, 200) } : {}),
     executedActions,
+    ...terminalData,
   }
 }
