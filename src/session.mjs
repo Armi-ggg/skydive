@@ -3950,7 +3950,7 @@ export class Session {
           task.terminalResult = {
             shell: performed.shell === 'cmd' ? 'cmd' : 'powershell',
             cwd: typeof performed.cwd === 'string' ? performed.cwd.slice(0, 2_000) : '',
-            ok: performed.ok === true,
+            ok: performed.ok === true || performed.exitCode === 0,
             exitCode: Number.isInteger(performed.exitCode) ? performed.exitCode : null,
             timedOut: performed.timedOut === true,
             spawnError: performed.spawnError === true,
