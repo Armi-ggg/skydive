@@ -580,6 +580,14 @@ function settleLiveTask(task, outcome) {
   task.live.settle?.(outcome)
 }
 
+function sanitizeTerminalOutput(value) {
+  return String(value ?? '')
+    .replace(/\b(?:sk-|nvapi-|AIza|gh[pousr]_|github_pat_|xox[baprs]-)[\w./+=-]+/gi, '[redacted]')
+    .replace(/\bBearer\s+[\w./+=-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(password|passwd|pwd|secret|token|api[_ -]?key|access[_ -]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+    .slice(0, 6_000)
+}
+
 const staleMessages = {
   capture_timeout: '屏幕画面读取超时，请重试',
   capture: '无法读取屏幕画面，请重试',
@@ -1893,6 +1901,9 @@ export class Session {
         ...(verifyInputAvailable && { verifyInputAvailable: true }),
         ...(grouped && { taskReview: true, kind: a.name }),
         ...(messageReview && { messageReview }),
+        ...(a.name === 'terminal' && { terminalCommand: {
+          shell: a.shell, command: a.command, cwd: a.cwd || '', timeoutMs: a.timeoutMs,
+        } }),
         ...(backgroundApproval && { backgroundApproval }),
         ...(isolatedApproval && { isolatedApproval }),
       })
@@ -3916,7 +3927,7 @@ export class Session {
       task.dispatch = dispatch
       if (policyTicket) task.policyTicket = policyTicket
       try {
-        await this.host.perform(
+        const performed = await this.host.perform(
           a,
           cfg,
           dispatch ? AbortSignal.any([signal, dispatch.controller.signal]) : signal,
@@ -3935,6 +3946,19 @@ export class Session {
           verifyAx,
           reportInputProgress,
         )
+        if (a.name === 'terminal' && performed && typeof performed === 'object') {
+          task.terminalResult = {
+            shell: performed.shell === 'cmd' ? 'cmd' : 'powershell',
+            cwd: typeof performed.cwd === 'string' ? performed.cwd.slice(0, 2_000) : '',
+            ok: performed.ok === true,
+            exitCode: Number.isInteger(performed.exitCode) ? performed.exitCode : null,
+            timedOut: performed.timedOut === true,
+            spawnError: performed.spawnError === true,
+            error: sanitizeTerminalOutput(performed.error || ''),
+            stdout: sanitizeTerminalOutput(performed.stdout || ''),
+            stderr: sanitizeTerminalOutput(performed.stderr || ''),
+          }
+        }
         if (dispatchEntry) task.progress?.confirmDispatched?.(dispatchEntry, { verified: true })
       } catch (error) {
         if (dispatchEntry && (error?.dispatched || error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT')) {
