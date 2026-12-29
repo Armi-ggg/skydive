@@ -312,6 +312,7 @@ const FLOOR_MESSAGES = {
   'multiline-type': '包含换行的文本输入可能触发提交或执行，需要你明确确认。',
   'dangerous-key': '该快捷键可能删除或中断内容，需要你明确确认。',
   'terminal-input': '检测到终端应用，终端输入始终需要你明确确认。',
+  'terminal-command': '请检查完整命令、Shell 和工作目录，再明确批准执行。',
   'terminal-command': '直接执行系统命令前，必须检查完整命令并明确批准。',
   'sensitive-field': '检测到敏感或密码相关控件，需要你明确确认。',
   'high-risk-action': '检测到发送、删除、支付、发布或授权类操作，需要你明确确认。',
@@ -359,6 +360,7 @@ export function isSendAction(a, ctx) {
 
 export function assessSafetyFloor(a, ctx = {}) {
   if (!a || typeof a !== 'object') return { blocked: true, reason: 'risk-unknown', message: FLOOR_MESSAGES['risk-unknown'] }
+  if (a.name === 'terminal') return { blocked: true, reason: 'terminal-command', message: FLOOR_MESSAGES['terminal-command'] }
   // Direct OS commands are never covered by Smart/Turbo or a previous approval.
   // Session must present this exact command for an explicit, per-command review.
   if (a.name === 'terminal') return { blocked: true, reason: 'terminal-command', message: FLOOR_MESSAGES['terminal-command'] }
@@ -566,6 +568,19 @@ export function evaluateApproval(a, config, ctx = {}) {
       requiresReview: true,
       safetyFloor: 'terminal-command',
       reviewReason: FLOOR_MESSAGES['terminal-command'] + '\n' + (a.shell === 'cmd' ? 'CMD' : 'PowerShell') + ':\n' + a.command,
+      allowCountdown: false,
+      allowGrouped: false,
+      reuseApproval: false,
+      autoAllowed: false,
+    }
+  }
+
+  if (a.name === 'terminal' && config.dryRun !== true) {
+    return {
+      policy,
+      requiresReview: true,
+      safetyFloor: 'terminal-command',
+      reviewReason: FLOOR_MESSAGES['terminal-command'],
       allowCountdown: false,
       allowGrouped: false,
       reuseApproval: false,
