@@ -2192,7 +2192,8 @@ const host = {
           exitCode: null,
           stdout: '',
           stderr: redactTerminalOutput(error?.message || 'Terminal execution failed'),
-          spawnError: true,
+          spawnError: !/timed out/i.test(error?.message || ''),
+          timedOut: /timed out/i.test(error?.message || ''),
           outputTruncated: false,
         }
       }
