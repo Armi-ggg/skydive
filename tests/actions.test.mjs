@@ -899,6 +899,8 @@ test('direct terminal actions validate their shell and always require explicit p
     command: 'Get-Date',
     timeoutMs: 5000,
   })
+  const scoped = action({ name: 'terminal', command: 'Get-ChildItem', cwd: 'C:\\Work' })
+  assert.equal(scoped.cwd, 'C:\\Work')
   assert.equal(assessSafetyFloor(command).reason, 'terminal-command')
   assert.equal(evaluateApproval(command, { desktop: false }).requiresReview, true)
   const turbo = evaluateApproval(action({ name: 'terminal', shell: 'cmd', command: 'ver' }), {
