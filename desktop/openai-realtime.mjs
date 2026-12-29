@@ -689,7 +689,7 @@ export class OpenAiRealtimeSession {
     if (!chunks.length) return false
     // Speech is buffered locally while the assistant is talking. It is sent
     // only after the playback queue drains, so replies are not cut off.
-    if (this.speaking && !this.autoBargeIn) {
+    if ((this.speaking || this.responseActive || this.pendingCalls.size > 0) && !this.autoBargeIn) {
       this.#queueDeferredSpeech(chunks)
       return true
     }
@@ -699,7 +699,7 @@ export class OpenAiRealtimeSession {
   }
 
   #queueDeferredSpeech(chunks) {
-    const limit = this.inputSampleRate * 8
+    const limit = this.inputSampleRate * 30
     for (const chunk of chunks) {
       const copy = Float32Array.from(chunk)
       this.deferredSpeech.push(copy)
