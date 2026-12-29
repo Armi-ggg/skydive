@@ -1086,9 +1086,10 @@ export class LiveSession {
       }
 
       const hasInput = validated.some((a) => !visibleOnly.has(a.name))
+      const terminalOnly = validated.every((a) => a.name === 'terminal' || visibleOnly.has(a.name))
 
-      // Hard boundary: without screen sharing, NEVER execute any desktop action.
-      if (!this.screenSharing) {
+      // Direct terminal commands are local OS actions and do not require screen sharing.
+      if (!this.screenSharing && !terminalOnly) {
         immediateResponses.push({
           id: callId,
           name,
@@ -1105,13 +1106,14 @@ export class LiveSession {
       // observation frame. Visible-only annotations remain allowed when shared.
       const now = Date.now()
       const frame = this.frameContext
-      const frameBound =
+      const frameBound = terminalOnly || Boolean(
         frame &&
         (!hasInput || frame.reliable) &&
         now - frame.capturedAt <= this.maxFrameAgeMs &&
         args.frameId === frame.frameId
+      )
 
-      const selection = !frameBound && this.#geminiLive1 && this.handlers.onSelectionFrame &&
+      const selection = !frameBound && this.screenSharing && this.#geminiLive1 && this.handlers.onSelectionFrame &&
         frame?.reliable && now - frame.capturedAt <= this.maxFrameAgeMs && typeof args.frameId === 'string' &&
         this.liveGoal.correctedSelection
       if (!frameBound && !selection) {
