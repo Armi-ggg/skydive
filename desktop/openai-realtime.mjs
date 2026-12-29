@@ -206,7 +206,7 @@ const REALTIME_SYSTEM_POLICY =
   'Never assume an action succeeded before receiving a function_call_output with status="executed" and executed=true. ' +
   'If a function_call_output reports rejected, cancelled, failed, or unknown, acknowledge honestly and wait for the user; never retry an unknown action automatically.'
 
-export function submitRealtimeProposal(session, entry) {
+export function submitRealtimeProposal(session, entry, live = null) {
   return new Promise((resolve) => {
     entry.settle = resolve
     entry.abortController.signal.addEventListener(
@@ -228,7 +228,13 @@ export function submitRealtimeProposal(session, entry) {
       },
       { once: true },
     )
-    session.submit(entry.goal, { voice: true, live: entry })
+    void waitForLivePlayback(live, entry.abortController.signal).then(() => {
+      if (!entry.abortController.signal.aborted) session.submit(entry.goal, { voice: true, live: entry })
+    }).catch((error) => {
+      if (!entry.abortController.signal.aborted) resolve({
+        status: 'failed', reason: 'playback_wait_failed', error: error?.message || 'Playback did not finish', executed: false,
+      })
+    })
   })
 }
 
