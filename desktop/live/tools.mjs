@@ -164,39 +164,6 @@ export function submitLiveProposal(session, entry, live = null) {
     })
   })
 }
-  return new Promise((resolve) => {
-    // The dispatcher and cancellation path must see the same execution state.
-    entry.settle = resolve
-    entry.abortController.signal.addEventListener(
-      'abort',
-      () => {
-        if (session.task?.live === entry) {
-          const reason = entry.abortController.signal.reason?.message
-          const task = session.task
-          if (entry.onInterruptedInput && task.inputInFlight === 'type' && task.inputRecoveryToken &&
-              (reason === 'barge_in' || reason === 'server_interrupted' || reason === 'tool_cancelled')) {
-            session.takeOver('输入已暂停，可在本机核验后继续')
-            entry.onInterruptedInput(recoveryControls(session, entry.abortController.signal))
-          } else session.stop(undefined, 'cancelled')
-        }
-        const acted = Array.isArray(entry.executedActions) && entry.executedActions.some(isLiveInput)
-        if (entry.inputStarted || acted) {
-          resolve({
-            status: 'unknown',
-            reason: entry.inputStarted ? 'interrupted_in_flight' : 'interrupted_after_action',
-            executed: acted,
-            uncertain: true,
-            executedActions: entry.executedActions ?? [],
-          })
-          return
-        }
-        resolve({ status: 'cancelled', reason: 'cancelled', executed: false })
-      },
-      { once: true },
-    )
-    session.submit(entry.goal, { voice: true, live: entry })
-  })
-}
 
 export function fromLiveFrame(input, scaleY) {
   const a = action(input)
