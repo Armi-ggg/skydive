@@ -2198,7 +2198,7 @@ const host = {
         }
       }
       signal.throwIfAborted()
-      a.result = { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, outputTruncated: result.outputTruncated }
+      a.result = { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, timedOut: result.timedOut === true, spawnError: result.spawnError === true, outputTruncated: result.outputTruncated }
       send('terminalResult', result)
       timing('terminal', started)
       return result
