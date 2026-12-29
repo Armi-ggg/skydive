@@ -560,6 +560,19 @@ export function evaluateApproval(a, config, ctx = {}) {
         ? 'smart'
         : 'always')
 
+  if (a.name === 'terminal') {
+    return {
+      policy,
+      requiresReview: true,
+      safetyFloor: 'terminal-command',
+      reviewReason: FLOOR_MESSAGES['terminal-command'],
+      allowCountdown: false,
+      allowGrouped: false,
+      reuseApproval: false,
+      autoAllowed: false,
+    }
+  }
+
   if (!config.desktop || visible || config.dryRun === true) {
     return {
       policy,
