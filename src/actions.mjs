@@ -490,6 +490,7 @@ export function action(input) {
       if (!['powershell', 'cmd'].includes(shell)) throw Error('不支持的终端类型')
       a.shell = shell
       a.command = string(input.command, 6000, { multiline: true, nonblank: true })
+      if (input.cwd != null) a.cwd = string(input.cwd, 2_000, { nonblank: true })
       a.timeoutMs = number(input.timeoutMs ?? 30000, 1000, 120000)
       break
     }
@@ -508,12 +509,6 @@ export function action(input) {
         if (typeof input.corner !== 'string' || !panelCorners.has(input.corner)) throw Error('动作格式无效')
         a.corner = input.corner
       }
-      break
-    case 'terminal':
-      a.shell = input.shell === 'cmd' ? 'cmd' : 'powershell'
-      a.command = string(input.command, 12_000, { multiline: true, nonblank: true })
-      if (input.cwd != null) a.cwd = string(input.cwd, 2_000, { nonblank: true })
-      a.timeoutMs = number(input.timeoutMs ?? 30_000, 1_000, 120_000)
       break
     case 'done':
       a.text = string(input.text || '已完成', 600)
