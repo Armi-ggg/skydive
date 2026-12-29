@@ -158,7 +158,7 @@ import {
   resolveSpeechSelection,
   resolveVoicePack,
 } from './speech.mjs'
-import { LocalTts } from './tts.mjs'
+import { LocalTts, resolvePowerShellCommand } from './tts.mjs'
 import { createBridgeController, explicitSocketFromEnv, isPrivateIpcEnv } from './bridge.mjs'
 import { createUpdater, detectAppRuntime } from './updater.mjs'
 import { createUpdatePrompt, pickOfflineUpdate } from './update-prompt.mjs'
@@ -188,6 +188,98 @@ import { createGlobalPttController, createShortcutManager, detectGlobalPttCapabi
 
 const { app, BrowserWindow, Menu, dialog, globalShortcut, ipcMain, screen, shell, systemPreferences } = electron
 const screenshotSize = (frame) => electron.nativeImage.createFromDataURL(frame).getSize()
+
+const MAX_TERMINAL_OUTPUT_BYTES = 16 * 1024
+function redactTerminalOutput(value) {
+  return String(value || '')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{20,})\b/g, '[redacted token]')
+    .replace(/\bBearer\s+[^\s]+/gi, 'Bearer [redacted]')
+    .replace(/(password|passwd|api[_ -]?key|access[_ -]?token)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+}
+
+function runWindowsTerminalCommand(action, signal) {
+  if (process.platform !== 'win32') throw Error('Direct CMD/PowerShell execution is available only on Windows. Enable screen sharing to use visible desktop control instead.')
+  signal?.throwIfAborted()
+  const shellName = action.shell === 'cmd' ? 'cmd' : 'powershell'
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+  const command = shellName === 'cmd'
+    ? join(systemRoot, 'System32', 'cmd.exe')
+    : resolvePowerShellCommand({ env: process.env, exists: existsSync })
+  const args = shellName === 'cmd'
+    ? ['/d', '/s', '/c', action.command]
+    : ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(action.command, 'utf16le').toString('base64')]
+  let child
+  try {
+    child = spawn(command, args, {
+      cwd: process.cwd(),
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
+    })
+  } catch (error) {
+    throw Error('Could not start ' + shellName + ': ' + (error?.message || 'spawn failed'))
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let totalBytes = 0
+    let outputTruncated = false
+    const stdout = [], stderr = []
+    const collect = (target, chunk) => {
+      const remaining = MAX_TERMINAL_OUTPUT_BYTES - totalBytes
+      if (remaining <= 0) {
+        outputTruncated = true
+        return
+      }
+      const slice = chunk.subarray(0, remaining)
+      target.push(slice.toString('utf8'))
+      totalBytes += slice.length
+      if (slice.length < chunk.length) outputTruncated = true
+    }
+    child.stdout?.on('data', chunk => collect(stdout, chunk))
+    child.stderr?.on('data', chunk => collect(stderr, chunk))
+    const terminate = () => {
+      try { child.kill() } catch {}
+      if (Number.isInteger(child.pid)) {
+        try {
+          const killer = spawn(join(systemRoot, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], {
+            windowsHide: true, shell: false, stdio: 'ignore',
+          })
+          killer.unref?.()
+        } catch {}
+      }
+    }
+    const finish = (error, code, signalName) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      if (error) return reject(error)
+      resolve({
+        shell: shellName,
+        command: action.command,
+        exitCode: Number.isInteger(code) ? code : null,
+        signal: signalName || null,
+        stdout: redactTerminalOutput(stdout.join('')),
+        stderr: redactTerminalOutput(stderr.join('')),
+        outputTruncated,
+      })
+    }
+    const onAbort = () => {
+      terminate()
+      finish(signal.reason instanceof Error ? signal.reason : Error('Terminal command cancelled'))
+    }
+    const timer = setTimeout(() => {
+      terminate()
+      finish(Error('Terminal command timed out after ' + action.timeoutMs + ' ms'))
+    }, action.timeoutMs)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    child.once('error', error => finish(Error('Could not start ' + shellName + ': ' + error.message)))
+    child.once('close', (code, signalName) => finish(null, code, signalName))
+  })
+}
 const nativePlanner = (slot, provider) => createNativePlanner(slot, provider, screenshotSize, modelPool.send)
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const { macBundle, isPackaged } = detectAppRuntime(root, app.isPackaged)
@@ -2081,6 +2173,14 @@ const host = {
   reportsMouseDown: true,
   async perform(a, cfg, signal, assertFocus, beforePress, verifyAx, reportInputProgress) {
     const started = performance.now()
+    if (a.name === 'terminal') {
+      const result = await runWindowsTerminalCommand(a, signal)
+      signal.throwIfAborted()
+      a.result = { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, outputTruncated: result.outputTruncated }
+      send('terminalResult', result)
+      timing('terminal', started)
+      return
+    }
     if (cfg.desktop) {
       if (!control) throw Error('桌面控制已退出')
       mark({ name: 'clearPreview' })
