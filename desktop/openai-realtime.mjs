@@ -1,9 +1,10 @@
 import { CONTINUATION_POLICY, LiveGoal } from './live/interruption.mjs'
 import { createHash, randomInt, randomUUID } from 'node:crypto'
+import { LocalSpeechGate } from './live/audio-gate.mjs'
 import { action, visibleOnly } from '../src/actions.mjs'
 import { inspectApiKey } from '../src/key-detect.mjs'
 import { LiveFollowUpGuard } from './live/follow-up.mjs'
-import { ANNOTATION_POLICY, annotations } from './live/tools.mjs'
+import { ANNOTATION_POLICY, annotations, waitForLivePlayback } from './live/tools.mjs'
 import {
   LIVE_TOOL_NAME,
   formatToolOutcome,
@@ -283,7 +284,7 @@ export class OpenAiRealtimeSession {
       frameIntervalMs = DEFAULT_FRAME_INTERVAL_MS,
       maxFrameAgeMs = DEFAULT_MAX_FRAME_AGE_MS,
       startTimeoutMs = DEFAULT_START_TIMEOUT_MS,
-      autoBargeIn = true,
+      autoBargeIn = false,
       tagFrame,
       now = () => Date.now(),
       Socket = globalThis.WebSocket,
@@ -342,6 +343,9 @@ export class OpenAiRealtimeSession {
     this.lastFrameSentAt = -Infinity
     this.lastFrameHash = ''
     this.bargeInSamples = 0
+    this.speechGate = new LocalSpeechGate({ sampleRate: inputSampleRate })
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
 
     // Remember every call ID across the lifetime of this controller (including
     // across reconnects) so replayed tool calls can never execute twice.
@@ -521,6 +525,9 @@ export class OpenAiRealtimeSession {
     this.transcriptBuffers.clear()
     this.cancelledResponseIds.clear()
     this.bargeInSamples = 0
+    this.speechGate.reset()
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
     this.#emitState()
 
     const deferred = (this.readyDeferred = Promise.withResolvers())
@@ -555,7 +562,7 @@ export class OpenAiRealtimeSession {
               turn_detection: {
                 type: 'server_vad',
                 create_response: true,
-                interrupt_response: true,
+                interrupt_response: false,
               },
             },
             output: {
@@ -626,6 +633,9 @@ export class OpenAiRealtimeSession {
       this.bargeInSamples = 0
       this.carrySample = null
       this.phase = 0
+      this.speechGate.reset()
+      this.deferredSpeech = []
+      this.deferredSpeechSamples = 0
     }
     this.#emitState()
   }
@@ -668,19 +678,44 @@ export class OpenAiRealtimeSession {
 
   pushAudio(samples, inputRate = this.inputSampleRate) {
     if (!this.ready || this.closed || !this.micActive || !samples?.length) return false
+    const chunks = this.speechGate.push(samples)
+    if (!chunks.length) return false
+    // Speech is buffered locally while the assistant is talking. It is sent
+    // only after the playback queue drains, so replies are not cut off.
+    if (this.speaking && !this.autoBargeIn) {
+      this.#queueDeferredSpeech(chunks)
+      return true
+    }
+    let sent = false
+    for (const chunk of chunks) sent = this.#sendAudioChunk(chunk, inputRate) || sent
+    return sent
+  }
+
+  #queueDeferredSpeech(chunks) {
+    const limit = this.inputSampleRate * 8
+    for (const chunk of chunks) {
+      const copy = Float32Array.from(chunk)
+      this.deferredSpeech.push(copy)
+      this.deferredSpeechSamples += copy.length
+    }
+    while (this.deferredSpeechSamples > limit && this.deferredSpeech.length) {
+      this.deferredSpeechSamples -= this.deferredSpeech.shift().length
+    }
+  }
+
+  #sendAudioChunk(samples, inputRate) {
+    if (!samples?.length || !this.ready || this.closed || !this.micActive) return false
     if ((this.socket?.bufferedAmount ?? 0) > MAX_BUFFERED_BYTES) {
       this.#handleDisconnect('OpenAI Realtime 连接拥塞，已停止收音', true)
       return false
     }
-    // A continuation can be waiting for a frame or response.created before
-    // the server reports speech_started. Let local speech veto it immediately.
     const canInterrupt = this.autoBargeIn && (this.speaking || this.responseActive || this.pendingCalls.size > 0 || this.liveGoal.resuming)
     const awaitingSpeech = this.screenSharing && this.#awaitingSharedSpeech
     if (canInterrupt || awaitingSpeech) {
       let sum = 0
       for (let i = 0; i < samples.length; i++) {
-        const s = Number(samples[i]) || 0
-        sum += s * s
+        const sample = Number(samples[i]) || 0
+        sum += sample * sample
       }
       const rms = Math.sqrt(sum / samples.length)
       const minSamples = Math.round(inputRate * BARGE_IN_WINDOW_SEC)
@@ -699,11 +734,19 @@ export class OpenAiRealtimeSession {
     }
     const audio = float32ToPcm16Base64(this.#resampleStreamingChunk(samples, inputRate))
     if (!audio) return false
-    return this.#sendJson({
-      type: 'input_audio_buffer.append',
-      audio,
-    })
+    return this.#sendJson({ type: 'input_audio_buffer.append', audio })
   }
+
+  #flushDeferredSpeech() {
+    if (this.speaking || !this.ready || this.closed || !this.micActive || !this.deferredSpeech.length) return false
+    const chunks = this.deferredSpeech
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
+    let sent = false
+    for (const chunk of chunks) sent = this.#sendAudioChunk(chunk, this.speechGate.sampleRate) || sent
+    return sent
+  }
+
 
   sendFrame(dataUrl, meta = {}) {
     if (!this.ready || this.closed || !this.screenSharing) return null
@@ -883,6 +926,7 @@ export class OpenAiRealtimeSession {
     this.audioBufferedSamples = 0
     this.#audioPartSamples.clear()
     this.#emitState()
+    this.#flushDeferredSpeech()
   }
 
   stopAudio(reason = 'manual', playback, stopRenderer = true) {
@@ -926,6 +970,7 @@ export class OpenAiRealtimeSession {
     // An output stop has already requested the real renderer clock. A
     // second stop would erase that clock and yield a fabricated zero.
     const stopped = this.stopAudio(reason, playback, !stoppedPlayback)
+    this.#flushDeferredSpeech()
     if (hadResponse && reason !== 'server_vad_barge_in') this.#sendJson({ type: 'response.cancel' })
     if (stoppedPlayback) {
       this.#completeStoppedResponse(activeResponseId, stoppedPlayback)
@@ -1647,6 +1692,9 @@ export class OpenAiRealtimeSession {
     this.ready = false
     this.state = 'disconnected'
     this.micActive = false
+    this.speechGate.reset()
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
     this.screenSharing = false
     this.responseActive = false
     this.activeResponseId = null
@@ -1674,6 +1722,9 @@ export class OpenAiRealtimeSession {
     this.ready = false
     this.state = 'closed'
     this.micActive = false
+    this.speechGate.reset()
+    this.deferredSpeech = []
+    this.deferredSpeechSamples = 0
     this.screenSharing = false
     this.responseActive = false
     this.activeResponseId = null
