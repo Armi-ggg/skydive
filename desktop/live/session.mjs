@@ -1086,7 +1086,7 @@ export class LiveSession {
       }
 
       const hasInput = validated.some((a) => !visibleOnly.has(a.name))
-      const terminalOnly = validated.every((a) => a.name === 'terminal' || visibleOnly.has(a.name))
+      const terminalOnly = validated.some((a) => a.name === 'terminal') && validated.every((a) => a.name === 'terminal' || a.name === 'done')
 
       // Direct terminal commands are local OS actions and do not require screen sharing.
       if (!this.screenSharing && !terminalOnly) {
