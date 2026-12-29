@@ -211,7 +211,7 @@ function runWindowsTerminalCommand(action, signal) {
   let child
   try {
     child = spawn(command, args, {
-      cwd: process.cwd(),
+      cwd: action.cwd || process.cwd(),
       windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -258,6 +258,7 @@ function runWindowsTerminalCommand(action, signal) {
       if (error) return reject(error)
       resolve({
         shell: shellName,
+        cwd: action.cwd || process.cwd(),
         command: action.command,
         exitCode: Number.isInteger(code) ? code : null,
         signal: signalName || null,
@@ -2179,12 +2180,27 @@ const host = {
         send('terminalResult', { preview: true, shell: a.shell, command: a.command })
         return
       }
-      const result = await runWindowsTerminalCommand(a, signal)
+      let result
+      try {
+        result = await runWindowsTerminalCommand(a, signal)
+      } catch (error) {
+        signal.throwIfAborted()
+        result = {
+          shell: a.shell,
+          cwd: a.cwd || process.cwd(),
+          command: a.command,
+          exitCode: null,
+          stdout: '',
+          stderr: redactTerminalOutput(error?.message || 'Terminal execution failed'),
+          spawnError: true,
+          outputTruncated: false,
+        }
+      }
       signal.throwIfAborted()
       a.result = { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, outputTruncated: result.outputTruncated }
       send('terminalResult', result)
       timing('terminal', started)
-      return
+      return result
     }
     if (cfg.desktop) {
       if (!control) throw Error('桌面控制已退出')
