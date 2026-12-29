@@ -745,7 +745,7 @@ export class OpenAiRealtimeSession {
   }
 
   #flushDeferredSpeech() {
-    if (this.speaking || !this.ready || this.closed || !this.micActive || !this.deferredSpeech.length) return false
+    if (this.speaking || this.responseActive || this.pendingCalls.size || !this.ready || this.closed || !this.micActive || !this.deferredSpeech.length) return false
     const chunks = this.deferredSpeech
     this.deferredSpeech = []
     this.deferredSpeechSamples = 0
@@ -985,6 +985,7 @@ export class OpenAiRealtimeSession {
     this.#advanceTurn()
     this.cancelPendingCalls(reason)
     this.#emitState()
+    this.#flushDeferredSpeech()
 
     // Never delay cancellation or a pending approval while waiting for WebAudio.
     const turnId = this.turnId
@@ -1413,6 +1414,7 @@ export class OpenAiRealtimeSession {
     this.handlers.onTurnComplete?.({ sessionId, turnId: this.turnId })
     this.#advanceTurn()
     this.#emitState()
+    this.#flushDeferredSpeech()
   }
 
   // A client-requested tool follow-up can arrive after the next recording
