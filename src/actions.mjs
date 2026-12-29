@@ -509,6 +509,12 @@ export function action(input) {
         a.corner = input.corner
       }
       break
+    case 'terminal':
+      a.shell = input.shell === 'cmd' ? 'cmd' : 'powershell'
+      a.command = string(input.command, 12_000, { multiline: true, nonblank: true })
+      if (input.cwd != null) a.cwd = string(input.cwd, 2_000, { nonblank: true })
+      a.timeoutMs = number(input.timeoutMs ?? 30_000, 1_000, 120_000)
+      break
     case 'done':
       a.text = string(input.text || '已完成', 600)
       break
@@ -676,6 +682,7 @@ export function describe(a) {
 }
 
 export function needsReview(a, config) {
+  if (a?.name === 'terminal') return config.dryRun !== true
   if (!config.desktop || visibleOnly.has(a.name)) return false
   if (a.review || a.messageReview || isAxClick(a)) return true
   if (assessSafetyFloor(a, { observedLabel: a[observedLabel], ocrTarget: a[ocrTarget] }).blocked) return true
