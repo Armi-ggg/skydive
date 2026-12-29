@@ -25,7 +25,7 @@ test('speech gate emits a pre-roll only after a sustained speech onset', () => {
 })
 
 test('speech gate sends a short silence tail and then goes quiet again', () => {
-  const gate = new LocalSpeechGate({ sampleRate: 16000, minSpeechMs: 40, tailMs: 100 })
+  const gate = new LocalSpeechGate({ sampleRate: 16000, minSpeechMs: 40, tailMs: 60 })
   assert.ok(gate.push(frame(0.2)).length === 0)
   const speech = gate.push(frame(0.2))
   assert.ok(speech.length >= 1)
