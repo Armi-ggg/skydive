@@ -34,14 +34,14 @@ export function liveToolDeclarations({ blocking = false } = {}) {
     name: {
       type: 'STRING',
       description:
-        'Action name: terminal, click, doubleClick, rightClick, type, key, drag, scroll, move, mark, arrow, draw, clear, wait, done. terminal fields: shell (powershell or cmd), command, optional timeoutMs.',
+        'Action name: terminal, click, doubleClick, rightClick, type, key, drag, scroll, move, mark, arrow, draw, clear, wait, done. terminal fields: shell (powershell or cmd), command, optional cwd and timeoutMs.',
     },
     points: { type: 'ARRAY', items: { type: 'ARRAY', items: { type: 'INTEGER' } } },
   }
   for (const field of ['x', 'y', 'x2', 'y2', 'width', 'height', 'dx', 'dy', 'ms', 'timeoutMs']) {
     actionProps[field] = { type: 'INTEGER' }
   }
-  for (const field of ['text', 'key', 'shape', 'color', 'label', 'review', 'shell', 'command']) {
+  for (const field of ['text', 'key', 'shape', 'color', 'label', 'review', 'shell', 'command', 'cwd']) {
     actionProps[field] = { type: 'STRING' }
   }
   return [
@@ -188,6 +188,9 @@ export function formatToolOutcome(outcome) {
     ? outcome.executedActions.filter((a) => a?.name === 'terminal' && a.result).slice(-3).map((a) => ({
         shell: a.shell,
         command: String(a.command || '').slice(0, 180),
+        cwd: String(a.cwd || '' ).slice(0, 200),
+        timedOut: a.result.timedOut === true,
+        spawnError: a.result.spawnError === true,
         exitCode: a.result.exitCode,
         stdout: String(a.result.stdout || '').slice(0, 4000),
         stderr: String(a.result.stderr || '').slice(0, 2000),
